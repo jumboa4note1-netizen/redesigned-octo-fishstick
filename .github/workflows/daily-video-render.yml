@@ -1,0 +1,249 @@
+name: Daily Single-Worker MIDI-to-MP4 Video Pipeline (1 AM IST, 2 Videos/Day)
+
+on:
+  schedule:
+    # 1:00 AM IST (UTC+05:30) every night == 19:30 UTC daily
+    - cron: "30 19 * * *"
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "Hugging Face dataset repo with MIDIs (root) and WAVs (rendered_wavs/)"
+        required: false
+        default: "RdxradiTor/pianocore-subset-a-unique"
+      temp_repo:
+        description: "Optional explicit HF temp repo (blank = auto-find/create <user>/temp, else temp/ in main repo)"
+        required: false
+        default: ""
+      max_videos_per_day:
+        description: "Strict daily cap to avoid runner bans (default: 2)"
+        required: false
+        default: "2"
+      max_runtime_seconds:
+        description: "5-hour graceful checkpoint cutoff in seconds (default: 18000s = 5h)"
+        required: false
+        default: "18000"
+      chunk_seconds:
+        description: "Frame chunk size in seconds for zero-drift checkpointing (default: 15s = 900 frames)"
+        required: false
+        default: "15"
+      cooldown_checkpoint_sec:
+        description: "Cooldown before resuming an unfinished 5h-checkpointed video (default: 3600s = 1h)"
+        required: false
+        default: "3600"
+      cooldown_between_videos_sec:
+        description: "Cooldown after Video #1 completes before starting Video #2 (default: 7200s = 2h)"
+        required: false
+        default: "7200"
+      videos_done_today:
+        description: "Internal counter carried across Video #1 -> Video #2 cycle"
+        required: false
+        default: "0"
+      cycle_id:
+        description: "Internal cycle ID carried across 5h continuations and Video #2"
+        required: false
+        default: ""
+      continuation_song:
+        description: "Internal song path to resume immediately when continuing after a 5h checkpoint"
+        required: false
+        default: ""
+      force_run_today:
+        description: "Bypass daily 2-video cap (manual override only)"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: daily-piano-video-pipeline
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      should_run: ${{ steps.prep.outputs.should_run }}
+      action: ${{ steps.prep.outputs.action }}
+      cycle_id: ${{ steps.prep.outputs.cycle_id }}
+      videos_done_today: ${{ steps.prep.outputs.videos_done_today }}
+      chosen_midi: ${{ steps.prep.outputs.chosen_midi }}
+      target_mp4: ${{ steps.prep.outputs.target_mp4 }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Build Fahh MIDI web visualizer
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python HF & MIDI dependencies
+        run: pip install --no-cache-dir huggingface_hub>=0.25.0 requests>=2.31.0 mido>=1.3.0 Pillow>=10.0.0
+
+      - name: Select next alphabetical MIDI paired with rendered WAV
+        id: prep
+        env:
+          PYTHONUNBUFFERED: "1"
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          FORCE_FLAG=""
+          if [ "${{ inputs.force_run_today }}" = "true" ]; then
+            FORCE_FLAG="--force-run-today"
+          fi
+          python automation/daily_runner.py \
+            --mode prepare \
+            --source-repo "${{ inputs.source_repo || 'RdxradiTor/pianocore-subset-a-unique' }}" \
+            --temp-repo "${{ inputs.temp_repo || '' }}" \
+            --max-videos-per-day "${{ inputs.max_videos_per_day || '2' }}" \
+            --videos-done-today "${{ inputs.videos_done_today || '0' }}" \
+            --cycle-id "${{ inputs.cycle_id || '' }}" \
+            --continuation-song "${{ inputs.continuation_song || '' }}" \
+            --plan batch_state/daily_plan.json \
+            ${FORCE_FLAG}
+
+      - name: Upload built visualizer bundle & daily plan
+        if: steps.prep.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-video-bundle
+          path: |
+            dist/
+            batch_state/daily_plan.json
+          retention-days: 3
+
+  render_and_sync:
+    needs: prepare
+    if: needs.prepare.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    # 5h render limit + up to ~35m safety room for checkpoint/sync/upload before 6h GitHub hard kill
+    timeout-minutes: 340
+    outputs:
+      action: ${{ steps.render.outputs.action }}
+      cooldown_seconds: ${{ steps.render.outputs.cooldown_seconds }}
+      videos_done_today: ${{ steps.render.outputs.videos_done_today }}
+      continuation_song: ${{ steps.render.outputs.continuation_song }}
+      cycle_id: ${{ steps.render.outputs.cycle_id }}
+
+    steps:
+      - name: Checkout automation scripts
+        uses: actions/checkout@v4
+
+      - name: Download built visualizer & daily plan
+        uses: actions/download-artifact@v4
+        with:
+          name: daily-video-bundle
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Playwright & dependencies
+        run: |
+          pip install --no-cache-dir -r automation/requirements.txt
+          python -m playwright install chromium --with-deps
+
+      - name: Render checkpointed video chunks & precision-sync WAV (single worker)
+        id: render
+        env:
+          PYTHONUNBUFFERED: "1"
+          FAHH_LOG_INTERVAL_S: "300"
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python automation/daily_runner.py \
+            --mode render \
+            --plan batch_state/daily_plan.json \
+            --report-dir batch_state/reports \
+            --max-runtime-seconds "${{ inputs.max_runtime_seconds || '18000' }}" \
+            --chunk-seconds "${{ inputs.chunk_seconds || '15' }}" \
+            --cooldown-checkpoint-sec "${{ inputs.cooldown_checkpoint_sec || '3600' }}" \
+            --cooldown-between-videos-sec "${{ inputs.cooldown_between_videos_sec || '7200' }}" \
+            --width 1920 \
+            --height 1200 \
+            --fps 60 \
+            --crf 10 \
+            --preset-x264 slow \
+            --audio-bitrate 320k
+
+      - name: Upload detailed render & AV-sync logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-video-logs-${{ needs.prepare.outputs.cycle_id }}
+          path: batch_state/reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  cooldown_and_dispatch:
+    needs: [prepare, render_and_sync]
+    if: always() && needs.prepare.outputs.should_run == 'true' && (needs.render_and_sync.outputs.action == 'CONTINUE_SAME_VIDEO' || needs.render_and_sync.outputs.action == 'WAIT_NEXT_VIDEO')
+    runs-on: ubuntu-latest
+    # Supports up to 2h cooldown cleanly without timing out
+    timeout-minutes: 150
+    permissions:
+      actions: write
+      contents: read
+
+    steps:
+      - name: Cooldown & dispatch continuation or Video #2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ACTION="${{ needs.render_and_sync.outputs.action }}"
+          WAIT_S="${{ needs.render_and_sync.outputs.cooldown_seconds }}"
+          DONE="${{ needs.render_and_sync.outputs.videos_done_today }}"
+          CONT_SONG="${{ needs.render_and_sync.outputs.continuation_song }}"
+          CYCLE_ID="${{ needs.render_and_sync.outputs.cycle_id }}"
+
+          echo "Pipeline action=${ACTION} | videos_done=${DONE} | waiting=${WAIT_S}s | resume='${CONT_SONG}'"
+          ELAPSED=0
+          STEP=300
+          while [ "$ELAPSED" -lt "$WAIT_S" ]; do
+            REM=$((WAIT_S - ELAPSED))
+            if [ "$REM" -lt "$STEP" ]; then
+              sleep "$REM"
+              ELAPSED="$WAIT_S"
+            else
+              sleep "$STEP"
+              ELAPSED=$((ELAPSED + STEP))
+            fi
+            echo "[cooldown] ${ACTION}: ${ELAPSED}/${WAIT_S}s elapsed"
+          done
+
+          echo "Dispatching next workflow run (action=${ACTION}, videos_done_today=${DONE})..."
+          ARGS=(
+            workflow run daily-video-render.yml
+            --repo "${{ github.repository }}"
+            --ref "${{ github.ref_name }}"
+            -f "source_repo=${{ inputs.source_repo || 'RdxradiTor/pianocore-subset-a-unique' }}"
+            -f "max_videos_per_day=${{ inputs.max_videos_per_day || '2' }}"
+            -f "max_runtime_seconds=${{ inputs.max_runtime_seconds || '18000' }}"
+            -f "chunk_seconds=${{ inputs.chunk_seconds || '15' }}"
+            -f "cooldown_checkpoint_sec=${{ inputs.cooldown_checkpoint_sec || '3600' }}"
+            -f "cooldown_between_videos_sec=${{ inputs.cooldown_between_videos_sec || '7200' }}"
+            -f "videos_done_today=${DONE}"
+            -f "cycle_id=${CYCLE_ID}"
+          )
+          if [ -n "${{ inputs.temp_repo }}" ]; then
+            ARGS+=(-f "temp_repo=${{ inputs.temp_repo }}")
+          fi
+          if [ -n "${CONT_SONG}" ]; then
+            ARGS+=(-f "continuation_song=${CONT_SONG}")
+          fi
+          gh "${ARGS[@]}"
