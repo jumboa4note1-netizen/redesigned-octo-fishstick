@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -221,6 +222,11 @@ class ResilientHfClient:
           2) Do NOT yet have a valid `.mp4` inside `mp4/`.
         """
         tree = self.list_dataset_files(source_repo)
+        # Support Unicode NFC/NFD normalization lookup while keeping exact original paths for HF requests
+        nfc_lookup: dict[str, tuple[str, int]] = {}
+        for orig_p, sz in tree.items():
+            nfc_lookup.setdefault(unicodedata.normalize("NFC", orig_p), (orig_p, sz))
+
         wf_pre = wav_folder.strip().strip("/") + "/"
         mf_pre = mp4_folder.strip().strip("/") + "/"
         ignore_prefixes = (wf_pre, mf_pre, "temp/", "logs/")
@@ -236,7 +242,12 @@ class ResilientHfClient:
 
         for mpath in midi_paths:
             mp4_dst = map_midi_to_mp4_path(mpath, mp4_folder=mp4_folder)
-            if tree.get(mp4_dst, 0) >= min_mp4_bytes:
+            mp4_sz = tree.get(mp4_dst, 0)
+            if mp4_sz < min_mp4_bytes:
+                mp4_nfc = nfc_lookup.get(unicodedata.normalize("NFC", mp4_dst))
+                if mp4_nfc:
+                    mp4_sz = mp4_nfc[1]
+            if mp4_sz >= min_mp4_bytes:
                 completed_count += 1
                 continue
 
@@ -247,6 +258,11 @@ class ResilientHfClient:
                 if wsz >= min_wav_bytes:
                     matched_wav = wcand
                     matched_wav_sz = wsz
+                    break
+                w_nfc = nfc_lookup.get(unicodedata.normalize("NFC", wcand))
+                if w_nfc and w_nfc[1] >= min_wav_bytes:
+                    matched_wav = w_nfc[0]
+                    matched_wav_sz = w_nfc[1]
                     break
             if not matched_wav:
                 missing_wav_count += 1

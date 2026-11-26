@@ -40,8 +40,6 @@ from typing import Any, Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from av_sync import mux_verified_av  # noqa: E402
-from fahh_midi import FahhMidi, concat_mp4_chunks, verify_mp4  # noqa: E402
 from hf_temp_manager import (  # noqa: E402
     ResilientHfClient,
     TempLocation,
@@ -65,7 +63,8 @@ def set_github_outputs(pairs: dict[str, Any]) -> None:
         return
     with open(gh_out, "a", encoding="utf-8") as fh:
         for k, v in pairs.items():
-            fh.write(f"{k}={v}\n")
+            clean_v = str(v).replace("\r", " ").replace("\n", " ")
+            fh.write(f"{k}={clean_v}\n")
 
 
 def append_step_summary(lines: list[str]) -> None:
@@ -236,6 +235,14 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------------- Mode: render
 def cmd_render(args: argparse.Namespace) -> int:
+    import av_sync as _av_sync
+    import fahh_midi as _fahh_midi
+
+    mux_verified_av = globals().get("mux_verified_av", _av_sync.mux_verified_av)
+    FahhMidi = globals().get("FahhMidi", _fahh_midi.FahhMidi)
+    concat_mp4_chunks = globals().get("concat_mp4_chunks", _fahh_midi.concat_mp4_chunks)
+    verify_mp4 = globals().get("verify_mp4", _fahh_midi.verify_mp4)
+
     token = os.environ.get("HF_TOKEN")
     if not token:
         raise SystemExit("HF_TOKEN environment variable is required.")

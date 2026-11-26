@@ -915,8 +915,10 @@ def mux_verified_av(
             rt = subprocess.run(cmd_tail, capture_output=True, text=True, timeout=120)
             if rt.returncode == 0 and tail_mp4.exists():
                 concat_txt = work_dir / "concat.txt"
+                safe_vid = p_vid.as_posix().replace("'", "'\\''")
+                safe_tail = tail_mp4.as_posix().replace("'", "'\\''")
                 concat_txt.write_text(
-                    f"file '{p_vid.as_posix()}'\nfile '{tail_mp4.as_posix()}'\n",
+                    f"file '{safe_vid}'\nfile '{safe_tail}'\n",
                     encoding="utf-8",
                 )
                 ext_mp4 = work_dir / f"extended{p_out.suffix}"

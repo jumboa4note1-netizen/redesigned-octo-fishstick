@@ -83,10 +83,10 @@ jobs:
           fi
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -97,12 +97,12 @@ jobs:
           npm run build
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
       - name: Install Python HF & MIDI dependencies
-        run: pip install --no-cache-dir huggingface_hub>=0.25.0 requests>=2.31.0 mido>=1.3.0 Pillow>=10.0.0
+        run: pip install --no-cache-dir "huggingface_hub>=0.25.0" "requests>=2.31.0" "mido>=1.3.0" "Pillow>=10.0.0"
 
       - name: Select next alphabetical MIDI paired with rendered WAV
         id: prep
@@ -127,9 +127,9 @@ jobs:
 
       - name: Upload built visualizer bundle & daily plan
         if: steps.prep.outputs.should_run == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: daily-video-bundle
+          name: daily-video-bundle-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             dist/
             batch_state/daily_plan.json
@@ -150,20 +150,20 @@ jobs:
 
     steps:
       - name: Checkout automation scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download built visualizer & daily plan
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
-          name: daily-video-bundle
+          name: daily-video-bundle-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Install ffmpeg
         run: |
-          sudo apt-get update -qq
+          (sudo apt-get update -qq || (sleep 5 && sudo apt-get update -qq))
           sudo apt-get install -y --no-install-recommends ffmpeg
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -198,7 +198,7 @@ jobs:
 
       - name: Upload detailed render & AV-sync logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: daily-video-logs-${{ needs.prepare.outputs.cycle_id }}
           path: batch_state/reports/

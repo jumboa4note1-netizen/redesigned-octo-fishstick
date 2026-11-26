@@ -28,8 +28,12 @@ from urllib.parse import urlparse
 
 try:
     from playwright.sync_api import Browser, Page, sync_playwright
-except ImportError:  # pragma: no cover
-    sys.exit("Playwright is required:  pip install playwright && python -m playwright install chromium")
+    _PLAYWRIGHT_IMPORT_ERR: Optional[ImportError] = None
+except ImportError as _pw_exc:  # pragma: no cover
+    Browser = Any  # type: ignore[misc,assignment]
+    Page = Any  # type: ignore[misc,assignment]
+    sync_playwright = None  # type: ignore[assignment]
+    _PLAYWRIGHT_IMPORT_ERR = _pw_exc
 
 HERE = Path(__file__).resolve().parent
 _FORWARD_PROGRESS_JS = """
@@ -452,6 +456,10 @@ class FahhMidi:
         return self._pw.chromium.launch(headless=self.headless, args=launch_args)
 
     def start(self) -> "FahhMidi":
+        if sync_playwright is None:
+            raise FahhMidiError(
+                "Playwright is required to launch Chromium: pip install playwright && python -m playwright install chromium"
+            ) from _PLAYWRIGHT_IMPORT_ERR
         dist_dir: Optional[Path] = None
         if not self.explicit_url:
             dist_dir = _default_dist_dir()

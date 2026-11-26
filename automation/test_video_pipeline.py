@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import av_sync as avs  # noqa: E402
 import daily_runner as dr  # noqa: E402
+import fahh_midi as fm_mod  # noqa: E402
 from fahh_midi import FahhMidi, _PipeServer, concat_mp4_chunks, verify_mp4  # noqa: E402
 from hf_temp_manager import (  # noqa: E402
     ResilientHfClient,
@@ -450,11 +451,11 @@ class VideoPipelineUnitAndE2ETests(unittest.TestCase):
             return out
 
         orig_client = dr.ResilientHfClient
-        orig_fm = dr.FahhMidi
+        orig_fm = fm_mod.FahhMidi
         orig_mono = dr.time.monotonic
         try:
             dr.ResilientHfClient = FakeClient  # type: ignore
-            dr.FahhMidi = FakeFahhMidi  # type: ignore
+            fm_mod.FahhMidi = FakeFahhMidi  # type: ignore
             dr.time.monotonic = lambda: clock[0]  # type: ignore
             os.environ["HF_TOKEN"] = "hf_test_dummy"
 
@@ -546,7 +547,7 @@ class VideoPipelineUnitAndE2ETests(unittest.TestCase):
             self.assertNotIn("mp4/C_Song.mp4", store["RdxradiTor/pianocore-subset-a-unique"])
         finally:
             dr.ResilientHfClient = orig_client  # type: ignore
-            dr.FahhMidi = orig_fm  # type: ignore
+            fm_mod.FahhMidi = orig_fm  # type: ignore
             dr.time.monotonic = orig_mono  # type: ignore
             os.environ.pop("GITHUB_OUTPUT", None)
 
@@ -637,10 +638,10 @@ class VideoPipelineUnitAndE2ETests(unittest.TestCase):
                 return {"probe": verify_mp4(out_p, width, height, exact_frames=(end_frame - start_frame))}
 
         orig_client = dr.ResilientHfClient
-        orig_fm = dr.FahhMidi
+        orig_fm = fm_mod.FahhMidi
         try:
             dr.ResilientHfClient = FakeCrashClient  # type: ignore
-            dr.FahhMidi = CrashOnChunk2FahhMidi  # type: ignore
+            fm_mod.FahhMidi = CrashOnChunk2FahhMidi  # type: ignore
             os.environ["HF_TOKEN"] = "hf_test_dummy"
             plan_f = self.tmp / "crash_plan.json"
             rep_dir = self.tmp / "crash_reports"
@@ -669,7 +670,7 @@ class VideoPipelineUnitAndE2ETests(unittest.TestCase):
             self.assertGreater(ensure_free_disk_bytes(self.tmp, 1024, label="tmp"), 1024)
         finally:
             dr.ResilientHfClient = orig_client  # type: ignore
-            dr.FahhMidi = orig_fm  # type: ignore
+            fm_mod.FahhMidi = orig_fm  # type: ignore
 
     def test_07_stall_watchdog_aborts_hung_stream(self) -> None:
         srv = _PipeServer(dist_dir=None)
@@ -835,6 +836,50 @@ class VideoPipelineUnitAndE2ETests(unittest.TestCase):
         self.assertEqual(rep_copy.audio_codec, "pcm_s24le")
         self.assertEqual(rep_copy.audio_sample_rate, 96000)
         self.assertEqual(rep_copy.audio_bits_per_sample, 24)
+
+    def test_10_prepare_without_playwright_and_unicode_singlequote_safety(self) -> None:
+        # 1) Reproduce CI `prepare` job environment where `playwright` is NOT installed at all
+        script_dir = str(Path(__file__).resolve().parent)
+        probe_code = (
+            "import sys; sys.path.insert(0, %r); "
+            "sys.modules['playwright'] = None; sys.modules['playwright.sync_api'] = None; "
+            "import daily_runner as dr; "
+            "gh_out = %r; import os; os.environ['GITHUB_OUTPUT'] = gh_out; "
+            "dr.set_github_outputs({'chosen_midi': 'Chopin\\nLine.mid'}); "
+            "print('PREPARE_IMPORT_OK')" % (script_dir, str(self.tmp / "gh_newline.txt"))
+        )
+        res = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, f"daily_runner failed without playwright: {res.stderr}")
+        self.assertIn("PREPARE_IMPORT_OK", res.stdout)
+        self.assertEqual((self.tmp / "gh_newline.txt").read_text(encoding="utf-8").strip(), "chosen_midi=Chopin Line.mid")
+
+        # 2) Verify NFC/NFD Unicode MIDI<->WAV pairing (macOS NFD vs HF NFC)
+        fake_tree = {
+            "Chopin,_Fre\u0301de\u0301ric - Waltz.mid": 4096,
+            "rendered_wavs/Chopin,_Fr\u00e9d\u00e9ric - Waltz.wav": 81920,
+        }
+        with ResilientHfClient(token=None) as client:
+            client.list_dataset_files = lambda repo_id, **kw: fake_tree  # type: ignore
+            eligible, stats = client.scan_eligible_alphabetical("dummy/repo")
+            self.assertEqual(stats["eligible_ready"], 1)
+            self.assertEqual(eligible[0].source_midi_path, "Chopin,_Fre\u0301de\u0301ric - Waltz.mid")
+            self.assertEqual(eligible[0].source_wav_path, "rendered_wavs/Chopin,_Fr\u00e9d\u00e9ric - Waltz.wav")
+
+        # 3) Verify apostrophes in video filename don't break FFmpeg tail-extension concat.txt
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            midi_q = _create_test_midi(self.tmp / "L'Orage.mid", [0.30, 0.80, 1.30])
+            wav_q = _create_piano_like_wav(self.tmp / "L'Orage.wav", [0.50, 1.00, 1.50], total_dur_s=6.0)
+            vid_q = self.tmp / "L'Orage_silent.mp4"
+            _encode_synthetic_piano_chunk(range(0, 90), vid_q, width=320, height=240, fps=30, strike_frame=69)
+            out_q = self.tmp / "L'Orage_out.mp4"
+            rep_q = avs.mux_verified_av(
+                video_path=vid_q, audio_path=wav_q, midi_path=midi_q,
+                output_path=out_q,
+                manifest={"synchronization": {"firstNoteVideoTimeSeconds": 2.30, "firstNoteVideoFrame": 69}, "video": {"fps": 30}},
+                outro_padding_sec=0.5, audio_codec="flac", crf_tail=23, preset_tail="ultrafast",
+            )
+            self.assertTrue(rep_q.sync_verified)
+            self.assertGreater(rep_q.video_extended_s, 0.0)
 
 
 if __name__ == "__main__":
