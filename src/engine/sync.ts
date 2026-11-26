@@ -67,7 +67,7 @@ export function buildManifest(song: Song, sync: SyncConfig): SyncManifest {
     midiSummary: {
       tempoChanges: song.tempos.map((t) => ({ tick: t.tick, bpm: +t.bpm.toFixed(4), midiTimeSeconds: t.time, videoFrame: frameOfMidiTime(t.time, sync) })),
     },
-    muxHint: `ffmpeg -i video.mp4 -itsoffset ${off.toFixed(6)} -i audio.wav -c:v copy -c:a aac -b:a 320k muxed.mp4`,
+    muxHint: `ffmpeg -i video.mp4 -itsoffset ${off.toFixed(6)} -i audio.wav -c:v copy -c:a flac -compression_level 5 muxed.mp4`,
   };
 }
 

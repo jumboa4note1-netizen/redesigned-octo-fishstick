@@ -716,7 +716,7 @@ class VideoPipelineUnitAndE2ETests(unittest.TestCase):
             self.skipTest(f"No headless Chromium/Chrome/Edge available locally: {exc}")
 
         try:
-            fm.update({"video.width": 640, "video.height": 400, "video.fps": 30, "video.leadInSeconds": 2.0, "video.tailOutSeconds": 1.0})
+            fm.update({"video.width": 640, "video.height": 400, "video.fps": 30, "video.leadInSeconds": 2.0, "video.tailOutSeconds": 3.0})
             song_info = fm.load_midi(midi_path)
             self.assertEqual(song_info["noteCount"], 5)
             manifest = fm.api("getSyncManifest")
@@ -735,6 +735,16 @@ class VideoPipelineUnitAndE2ETests(unittest.TestCase):
             )
             self.assertEqual(r0["framesWritten"], mid_frame)
             self.assertEqual(r1["framesWritten"], total_frames - mid_frame)
+
+            # Verify 3s outro kinematics directly on real rendered Chromium pixels (2s coast -> 1s complete stop)
+            fm.update({"render.post.grain": 0, "render.ambientDust": False})
+            song_end = float(song_info["durationSeconds"])
+            f_c1 = fm.render_frame(self.tmp / "outro_c1.png", time=song_end + 0.5, width=640, height=400).read_bytes()
+            f_c2 = fm.render_frame(self.tmp / "outro_c2.png", time=song_end + 1.4, width=640, height=400).read_bytes()
+            f_s1 = fm.render_frame(self.tmp / "outro_s1.png", time=song_end + 2.2, width=640, height=400).read_bytes()
+            f_s2 = fm.render_frame(self.tmp / "outro_s2.png", time=song_end + 2.8, width=640, height=400).read_bytes()
+            self.assertNotEqual(f_c1, f_c2, "Expected blank outro lines to glide smoothly downward during 0..2s coast")
+            self.assertEqual(f_s1, f_s2, "Expected complete stationary hold during final 1s of 3s outro")
         finally:
             fm.close()
 
@@ -750,11 +760,13 @@ class VideoPipelineUnitAndE2ETests(unittest.TestCase):
         report = avs.mux_verified_av(
             video_path=assembled, audio_path=wav_path, midi_path=midi_path,
             output_path=final_mp4, manifest=manifest, expected_preroll_hint_s=0.45,
-            outro_padding_sec=1.0, crf_tail=18, preset_tail="ultrafast",
+            outro_padding_sec=0.25, audio_codec="flac", crf_tail=18, preset_tail="ultrafast",
         )
         # Visual strike at 2.30s; audio onset at 0.75s -> expected audio shift ~ +1.55s
         self.assertTrue(report.sync_verified)
         self.assertEqual(report.audit_verdict, "VERIFIED")
+        self.assertEqual(report.audio_codec, "flac")
+        self.assertEqual(report.video_extended_s, 0.0)
         self.assertAlmostEqual(report.applied_audio_delay_s, 1.55, delta=0.04)
         self.assertIsNotNone(report.post_mux_pre_strike_db)
         self.assertIsNotNone(report.post_mux_post_strike_db)
@@ -763,6 +775,66 @@ class VideoPipelineUnitAndE2ETests(unittest.TestCase):
 
         final_probe = verify_mp4(final_mp4, 640, 400, min_frames=total_frames, require_audio=True)
         self.assertEqual(final_probe["audio_streams"], 1)
+
+    def test_09_lossless_96khz_24bit_and_zero_reencode_copy_mux(self) -> None:
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe required")
+        midi_path = _create_test_midi(self.tmp / "HiRes_96k.mid", [0.30, 0.80, 1.30, 1.80])
+        sr = 96000
+        dur_s = 3.5
+        n_samples = int(round(dur_s * sr))
+        buf = bytearray()
+        onsets = [0.50, 1.00, 1.50, 2.00]
+        for i in range(n_samples):
+            t = i / float(sr)
+            val = 0.00012 * math.sin(2 * math.pi * 60.0 * t)
+            for k, ton in enumerate(onsets):
+                dt = t - ton
+                if 0.0 <= dt < 0.6:
+                    freq = 329.63 * (2 ** ((k % 5) / 12.0))
+                    env = (1.0 - math.exp(-dt / 0.002)) * math.exp(-dt / 0.2)
+                    val += 0.45 * env * math.sin(2 * math.pi * freq * dt)
+            s24 = max(-8388607, min(8388607, int(round(val * 8388607.0))))
+            b = s24.to_bytes(3, "little", signed=True)
+            buf.extend(b + b)
+        wav96 = self.tmp / "HiRes_96k.wav"
+        with wave.open(str(wav96), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(3)
+            wf.setframerate(sr)
+            wf.writeframes(bytes(buf))
+
+        vid = self.tmp / "hires_vid.mp4"
+        _encode_synthetic_piano_chunk(range(0, 240), vid, width=320, height=240, fps=30, strike_frame=69)
+        manifest = {
+            "synchronization": {"firstNoteVideoTimeSeconds": 2.30, "firstNoteVideoFrame": 69},
+            "video": {"fps": 30},
+        }
+
+        out_mp4 = self.tmp / "HiRes_flac.mp4"
+        rep_flac = avs.mux_verified_av(
+            video_path=vid, audio_path=wav96, midi_path=midi_path,
+            output_path=out_mp4, manifest=manifest, expected_preroll_hint_s=0.20,
+            outro_padding_sec=0.25, audio_codec="flac", crf_tail=23, preset_tail="ultrafast",
+        )
+        self.assertTrue(rep_flac.sync_verified)
+        self.assertEqual(rep_flac.audio_codec, "flac")
+        self.assertEqual(rep_flac.audio_sample_rate, 96000)
+        self.assertEqual(rep_flac.audio_bits_per_sample, 24)
+        p_flac = avs.probe_media_info(out_mp4)
+        self.assertEqual(int(p_flac["audio"]["sample_rate"]), 96000)
+        self.assertEqual(int(p_flac["audio"]["bits_per_raw_sample"]), 24)
+
+        out_mkv = self.tmp / "HiRes_copy.mkv"
+        rep_copy = avs.mux_verified_av(
+            video_path=vid, audio_path=wav96, midi_path=midi_path,
+            output_path=out_mkv, manifest=manifest, expected_preroll_hint_s=0.20,
+            outro_padding_sec=0.25, audio_codec="copy", crf_tail=23, preset_tail="ultrafast",
+        )
+        self.assertTrue(rep_copy.sync_verified)
+        self.assertEqual(rep_copy.audio_codec, "pcm_s24le")
+        self.assertEqual(rep_copy.audio_sample_rate, 96000)
+        self.assertEqual(rep_copy.audio_bits_per_sample, 24)
 
 
 if __name__ == "__main__":

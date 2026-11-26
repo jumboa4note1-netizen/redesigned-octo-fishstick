@@ -121,7 +121,7 @@ export function createApi(c: Controller) {
     cv.height = h;
     const ctx = cv.getContext("2d", { alpha: false })!;
     const t = o.time !== undefined ? o.time : midiTimeOfFrame(o.frame ?? 0, sync);
-    drawFrame(ctx, c.getSong(), t, doc.render, { width: w, height: h, dpr: 1, hitEps: 0.5 / sync.fps });
+    drawFrame(ctx, c.getSong(), t, doc.render, { width: w, height: h, dpr: 1, hitEps: 0.5 / sync.fps, tailOutSeconds: sync.tailOutSeconds });
     return cv.toDataURL(o.type ?? "image/png", o.quality);
   };
 
@@ -354,7 +354,7 @@ export function createApi(c: Controller) {
       };
       try {
         for (let f = start; f < end; f++) {
-          drawFrame(ctx, song, midiTimeOfFrame(f, sync), doc.render, { width: w, height: h, dpr: 1, hitEps });
+          drawFrame(ctx, song, midiTimeOfFrame(f, sync), doc.render, { width: w, height: h, dpr: 1, hitEps, tailOutSeconds: sync.tailOutSeconds });
           const rgba = ctx.getImageData(0, 0, w, h).data;
           if (pendingPost) await pendingPost;
           pendingPost = sendFrame(f, rgba);

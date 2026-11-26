@@ -18,9 +18,9 @@
  *  original renderer. Everything is deterministic: textures use an integer hash keyed by
  *  position / key index, never Math.random. Static layers are sprites cached per size.
  * ------------------------------------------------------------------ */
-import { SOLFEGE, isBlack, noteName, type NoteEvent } from "./midi";
+import { isBlack, type NoteEvent } from "./midi";
 import { ihash } from "./keypress";
-import { SANS, clamp, drawCheeks, darken, lighten, luminance, mix, newCanvas, noteColor, rgba, rrBottom, type Layout } from "./renderer";
+import { SANS, clamp, drawCheeks, darken, formatKeyLabel, lighten, luminance, mix, newCanvas, noteColor, rgba, rrBottom, type Layout } from "./renderer";
 import type { RenderSettings } from "./types";
 
 type Ctx = CanvasRenderingContext2D;
@@ -1265,23 +1265,7 @@ export function drawKeysPhysical(
       const midi = k + 21;
       const black = isBlack(midi);
       const pc = midi % 12;
-      const oct = Math.floor(midi / 12) - 1;
-      let txt = "";
-      switch (s.keyLabelMode) {
-        case "onlyC":
-          if (pc === 0) txt = `C${oct}`;
-          else if (k === 0) txt = "A0";
-          break;
-        case "allWhite":
-          if (!black) txt = noteName(midi, s.useFlats, false) + (pc === 0 ? String(oct) : "");
-          break;
-        case "all88":
-          txt = noteName(midi, s.useFlats, false) + (pc === 0 || k === 0 ? String(oct) : "");
-          break;
-        case "solfege":
-          if (!black) txt = SOLFEGE[pc];
-          break;
-      }
+      const txt = formatKeyLabel(midi, k, s.keyLabelMode, s.useFlats);
       if (!txt) continue;
       if (black) {
         if (L.kw[k] < 9) continue;

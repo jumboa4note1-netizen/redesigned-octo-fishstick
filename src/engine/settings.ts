@@ -354,7 +354,7 @@ num("video.width", "Video width", 1920, 320, 7680, 2, G.video, undefined, "px");
 num("video.height", "Video height", 1200, 240, 4320, 2, G.video, undefined, "px");
 num("video.fps", "Frame rate", 60, 1, 240, 1, G.video, undefined, "fps");
 num("video.leadInSeconds", "Lead-in offset", 2, 0, 30, 0.5, G.video, "Silent run-up before the first note", "s");
-num("video.tailOutSeconds", "Tail-out", 1, 0, 30, 0.5, G.video, undefined, "s");
+num("video.tailOutSeconds", "Outro duration", 3, 0, 30, 0.5, G.video, "Post-song outro (2s smooth blank glide to rest + 1s static hold by default)", "s");
 opt("video.qualityProfile", "Quality profile", "rgb-lossless", [
   { value: "rgb-lossless", label: "Archival master (max bitrate)" },
   { value: "yuv444-lossless", label: "High-quality editing grade" },

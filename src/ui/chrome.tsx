@@ -244,6 +244,7 @@ export function Transport({ player, snap, song, sync, speed, setSpeed, loopRange
   const bins = song.densityBins;
   const pts = bins.map((b, i) => `${((i + 0.5) / bins.length) * 100},${100 - b * 100}`).join(" ");
   const leadFrac = sync.leadInSeconds / span;
+  const tailFrac = sync.tailOutSeconds / span;
   const mA = song.measures[Math.max(0, Math.min(song.measures.length - 1, loopRange.start - 1))];
   const mB = song.measures[loopRange.end];
   const loopA = mA ? (mA.time - tMin) / span : 0;
@@ -337,6 +338,10 @@ export function Transport({ player, snap, song, sync, speed, setSpeed, loopRange
             </svg>
             {/* lead-in zone */}
             <div className="absolute inset-y-0 left-0 border-r border-dashed border-brass-500/30 bg-white/[0.025]" style={{ width: `${leadFrac * 100}%` }} />
+            {/* outro zone */}
+            {tailFrac > 0 && (
+              <div className="absolute inset-y-0 right-0 border-l border-dashed border-verdi-400/30 bg-white/[0.025]" style={{ width: `${tailFrac * 100}%` }} />
+            )}
             {/* loop range */}
             {loopRange.on && (
               <div
@@ -360,7 +365,7 @@ export function Transport({ player, snap, song, sync, speed, setSpeed, loopRange
         <div className="flex flex-col justify-center leading-tight">
           <span className="eyebrow !text-[9px]">Measure · Beat</span>
           <span className="tabular text-[13.5px] font-semibold text-bone-100">
-            {snap.measure > 0 ? `${snap.measure} · ${snap.beat}/${snap.beatCount}` : "—"}
+            {snap.inOutro ? "Outro" : snap.measure > 0 ? `${snap.measure} · ${snap.beat}/${snap.beatCount}` : snap.t < 0 ? "Intro" : "—"}
           </span>
         </div>
         <div className="hidden flex-col justify-center leading-tight lg:flex">

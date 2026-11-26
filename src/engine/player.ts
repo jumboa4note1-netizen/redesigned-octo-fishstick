@@ -15,6 +15,7 @@ export interface PlayerSnapshot {
   measure: number;
   pedal: boolean;
   frame: number;
+  inOutro: boolean;
 }
 
 export interface LoopState {
@@ -46,6 +47,8 @@ export class Player {
   private listeners = new Set<() => void>();
   private schedUntil = -Infinity;
   private skipUntil = -Infinity;
+  private syncAudioBaseCtx = -1;
+  private syncAudioBaseMedia = 0;
   snapshot: PlayerSnapshot;
 
   constructor(song: Song) {
@@ -65,18 +68,20 @@ export class Player {
 
   private makeSnapshot(): PlayerSnapshot {
     const t = this.t;
-    const bt = beatAt(this.song, t);
+    const inOutro = t > this.song.duration;
+    const bt = beatAt(this.song, inOutro ? this.song.duration : t);
     const k = keyAt(this.song, t);
     return {
       t,
       playing: this.playing,
       bpm: t >= 0 ? bt.beatBpm : tempoAt(this.song, 0).bpm,
-      beat: bt.beat,
+      beat: inOutro ? 0 : bt.beat,
       beatCount: bt.beatCount,
       keyName: k.name,
-      measure: measureAt(this.song, t),
+      measure: inOutro ? 0 : measureAt(this.song, t),
       pedal: pedalAt(this.song, t),
       frame: frameOfMidiTime(t, this.sync),
+      inOutro,
     };
   }
   private emit() {
@@ -152,6 +157,7 @@ export class Player {
   private resetAudioPointer(t: number) {
     this.schedUntil = t - 0.002;
     this.skipUntil = -Infinity;
+    this.syncAudioBaseCtx = -1;
   }
   private scheduleRange(from: number, to: number, nowMedia: number) {
     const a = this.audio;
@@ -195,6 +201,7 @@ export class Player {
     if (this.t >= end - 0.01) this.t = -this.sync.leadInSeconds;
     this.playing = true;
     this.last = performance.now();
+    this.syncAudioBaseCtx = -1;
     this.audio.unlock();
     this.schedUntil = Math.max(this.t - 0.002, this.skipUntil);
     this.emit();
@@ -202,6 +209,7 @@ export class Player {
   pause() {
     if (!this.playing) return;
     this.playing = false;
+    this.syncAudioBaseCtx = -1;
     this.audio.stopAll(false);
     this.dirty = true;
     this.emit();
@@ -235,13 +243,13 @@ export class Player {
     let target: number | null = null;
     if (dir === 1) {
       for (const n of ns)
-        if (n.start > cur + 0.002) {
+        if (n.start > cur + 0.008) {
           target = n.start;
           break;
         }
     } else {
       for (let i = ns.length - 1; i >= 0; i--)
-        if (ns[i].start < cur - 0.002) {
+        if (ns[i].start < cur - 0.008) {
           target = ns[i].start;
           break;
         }
@@ -256,6 +264,7 @@ export class Player {
   }
   setSpeed(v: number) {
     this.speed = Math.max(0.05, v);
+    this.syncAudioBaseCtx = -1;
   }
   setLoop(l: LoopState) {
     this.loop = l;
@@ -268,7 +277,13 @@ export class Player {
   drawNow(ctx?: CanvasRenderingContext2D) {
     const c = ctx ?? this.canvas?.getContext("2d");
     if (!c || !this.w) return;
-    drawFrame(c, this.song, this.t, this.settings, { width: this.w, height: this.h, dpr: this.dpr, hitEps: 0.5 / this.sync.fps });
+    drawFrame(c, this.song, this.t, this.settings, {
+      width: this.w,
+      height: this.h,
+      dpr: this.dpr,
+      hitEps: 0.5 / this.sync.fps,
+      tailOutSeconds: this.sync.tailOutSeconds,
+    });
     this.dirty = false;
   }
   getCanvas() {
@@ -293,6 +308,24 @@ export class Player {
       const dt = Math.min(0.1, ((now - this.last) / 1000) * this.speed);
       this.last = now;
       let nt = this.t + dt;
+      // Anchor live clock to hardware WebAudio sample clock whenever running so notes and piano never drift
+      if (this.audio.enabled && this.audio.running) {
+        const ctxNow = this.audio.contextTime;
+        if (this.syncAudioBaseCtx < 0) {
+          this.syncAudioBaseCtx = ctxNow;
+          this.syncAudioBaseMedia = this.t;
+        } else {
+          const audioLocked = this.syncAudioBaseMedia + (ctxNow - this.syncAudioBaseCtx) * this.speed;
+          if (audioLocked >= this.t - 0.05 && Math.abs(audioLocked - nt) < 0.35) {
+            nt = Math.max(this.t, audioLocked);
+          } else {
+            this.syncAudioBaseCtx = ctxNow;
+            this.syncAudioBaseMedia = nt;
+          }
+        }
+      } else {
+        this.syncAudioBaseCtx = -1;
+      }
       const song = this.song;
       const end = song.duration + this.sync.tailOutSeconds;
       let loopEndT = Infinity;
@@ -306,6 +339,7 @@ export class Player {
           nt = aT;
           this.audio.stopAll(false);
           this.schedUntil = aT - 0.002;
+          this.syncAudioBaseCtx = -1;
         }
       }
       let stopAtNote: NoteEvent | null = null;

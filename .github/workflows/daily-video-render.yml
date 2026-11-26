@@ -192,7 +192,8 @@ jobs:
             --fps 60 \
             --crf 10 \
             --preset-x264 slow \
-            --audio-bitrate 320k \
+            --audio-codec flac \
+            --outro-padding 0.25 \
             --stall-timeout-sec "${{ inputs.stall_timeout_sec || '180' }}"
 
       - name: Upload detailed render & AV-sync logs

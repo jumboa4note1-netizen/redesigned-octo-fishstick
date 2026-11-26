@@ -641,6 +641,7 @@ def cmd_render(args: argparse.Namespace) -> int:
             manifest=manifest,
             expected_preroll_hint_s=float(args.preroll_hint),
             outro_padding_sec=float(args.outro_padding),
+            audio_codec=str(args.audio_codec),
             audio_bitrate=args.audio_bitrate,
             crf_tail=args.crf,
             preset_tail=args.preset_x264,
@@ -737,7 +738,8 @@ def cmd_render(args: argparse.Namespace) -> int:
             f"- **MIDI:** `{midi_repo_path}`",
             f"- **WAV :** `{wav_repo_path}`",
             f"- **MP4 :** `{source_repo}/{target_mp4_path}` ({final_probe['size_bytes'] / (1024*1024):.2f} MB, {final_probe['duration']:.2f}s)",
-            f"- **Sync:** shift `{sync_report.applied_audio_delay_s:+.4f}s` ({sync_report.applied_delay_samples:+d} samples) | xcorr r=`{sync_report.xcorr_confidence}` | pre=`{sync_report.post_mux_pre_strike_db}dB`, post=`{sync_report.post_mux_post_strike_db}dB`",
+            f"- **Audio:** `{sync_report.audio_codec}` @ `{sync_report.audio_sample_rate}Hz/{sync_report.audio_bits_per_sample}-bit` (lossless zero-video-reencode `{sync_report.applied_audio_delay_s:+.4f}s` / `{sync_report.applied_delay_samples:+d}` samples)",
+            f"- **Sync:** xcorr r=`{sync_report.xcorr_confidence}` | pre=`{sync_report.post_mux_pre_strike_db}dB`, post=`{sync_report.post_mux_post_strike_db}dB` | verdict=`{sync_report.audit_verdict}`",
             f"- **Next Action:** `{action}` (cooldown `{next_cooldown_s}s`)",
         ])
         return 0
@@ -865,9 +867,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--fps", type=int, default=60)
     ap.add_argument("--crf", type=int, default=10)
     ap.add_argument("--preset-x264", default="slow")
+    ap.add_argument("--audio-codec", default="flac", choices=("flac", "alac", "copy", "aac"), help="Lossless native audio codec in MP4/MKV (default: flac)")
     ap.add_argument("--audio-bitrate", default="320k")
     ap.add_argument("--preroll-hint", type=float, default=0.25)
-    ap.add_argument("--outro-padding", type=float, default=2.5)
+    ap.add_argument("--outro-padding", type=float, default=0.25)
     ap.add_argument("--settings", default="")
     ap.add_argument("--preset", default="")
     ap.add_argument("--channel", default="", help="Optional Playwright browser channel (chrome / msedge)")

@@ -518,7 +518,7 @@ export default function App() {
             onClose={() => setPanel("none")}
           />
         )}
-        {!zen && panel === "syncInspector" && <SyncPanel song={song} sync={doc.video} t={snap.t} colors={r.colors} onSeekFrame={(f) => player.seekFrame(f)} onClose={() => setPanel("none")} />}
+        {!zen && panel === "syncInspector" && <SyncPanel song={song} sync={doc.video} t={snap.t} colors={r.colors} useFlats={r.useFlats} onSeekFrame={(f) => player.seekFrame(f)} onClose={() => setPanel("none")} />}
 
         {notice && (
           <div role="status" className={cn("glass absolute left-1/2 top-4 z-40 flex max-w-[min(560px,92%)] -translate-x-1/2 animate-pop-in items-center gap-3 rounded-2xl px-4 py-3 text-[12.5px]", notice.kind === "error" ? "!border-red-400/30 text-red-100" : "!border-verdi-400/30 text-bone-100")}>

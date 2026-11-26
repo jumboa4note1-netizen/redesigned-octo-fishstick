@@ -178,7 +178,7 @@ function ToggleChip({ checked, onChange }: { checked: boolean; onChange: (v: boo
 
 const ROW_H = 30;
 
-export function SyncPanel({ song, sync, t, colors, onSeekFrame, onClose }: { song: Song; sync: SyncConfig; t: number; colors: ColorsStyle; onSeekFrame: (f: number) => void; onClose: () => void }) {
+export function SyncPanel({ song, sync, t, colors, useFlats = false, onSeekFrame, onClose }: { song: Song; sync: SyncConfig; t: number; colors: ColorsStyle; useFlats?: boolean; onSeekFrame: (f: number) => void; onClose: () => void }) {
   const m = useMemo(() => buildManifest(song, sync), [song, sync]);
   const [scroll, setScroll] = useState(0);
   const [viewH, setViewH] = useState(320);
@@ -286,7 +286,7 @@ export function SyncPanel({ song, sync, t, colors, onSeekFrame, onClose }: { son
                   >
                     <span className="text-bone-600">{i + 1}</span>
                     <span className="font-semibold text-brass-300">
-                      {noteName(n.midi)} <span className="font-normal text-bone-600">({n.midi})</span>
+                      {noteName(n.midi, useFlats)} <span className="font-normal text-bone-600">({n.midi})</span>
                     </span>
                     <span className="flex items-center gap-1.5">
                       <i className="h-1.5 w-1.5 rounded-full" style={{ background: n.hand === ("R" as Hand) ? colors.rightHand : colors.leftHand }} />

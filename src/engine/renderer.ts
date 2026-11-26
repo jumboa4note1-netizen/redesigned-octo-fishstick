@@ -20,6 +20,7 @@ import {
 } from "./midi";
 import { ihash, keyDepressAt, keyLightAt, type KeyNote, type PressParams } from "./keypress";
 import { drawKeysPhysical, type PressView } from "./keyboard";
+import { computeOutroState, DEFAULT_OUTRO_SECONDS } from "./outro";
 import type { ColorMode, ColorsStyle, PostStyle, RenderSettings } from "./types";
 
 export const SERIF = '"Cormorant", "Iowan Old Style", "Palatino Linotype", Georgia, serif';
@@ -270,8 +271,27 @@ export function hash(n: number) {
 
 /* -------------------------------- textures -------------------------------- */
 
-let feltPattern: CanvasPattern | null = null;
-let woodPattern: CanvasPattern | null = null;
+let feltCanvas: AnyCanvas | null = null;
+const feltPatterns = new WeakMap<CanvasRenderingContext2D, CanvasPattern | null>();
+let woodCanvasH: AnyCanvas | null = null;
+const woodPatternsH = new WeakMap<CanvasRenderingContext2D, CanvasPattern | null>();
+let woodCanvasV: AnyCanvas | null = null;
+const woodPatternsV = new WeakMap<CanvasRenderingContext2D, CanvasPattern | null>();
+let grainCanvas: AnyCanvas | null = null;
+const grainPatterns = new WeakMap<CanvasRenderingContext2D, CanvasPattern | null>();
+const filmPatterns = new WeakMap<CanvasRenderingContext2D, CanvasPattern | null>();
+
+function patternFrom(
+  cache: WeakMap<CanvasRenderingContext2D, CanvasPattern | null>,
+  ctx: CanvasRenderingContext2D,
+  makeCanvas: () => AnyCanvas,
+): CanvasPattern | null {
+  if (cache.has(ctx)) return cache.get(ctx) ?? null;
+  const p = ctx.createPattern(makeCanvas(), "repeat");
+  cache.set(ctx, p);
+  return p;
+}
+
 /** periodic 1-D value noise (period `per` lattice cells) from the integer hash */
 function pnoise(x: number, per: number, seed: number) {
   const i = Math.floor(x);
@@ -281,8 +301,8 @@ function pnoise(x: number, per: number, seed: number) {
   const t = f * f * (3 - 2 * f);
   return a + (b - a) * t;
 }
-function getFelt(ctx: CanvasRenderingContext2D) {
-  if (feltPattern) return feltPattern;
+function getFeltTile(): AnyCanvas {
+  if (feltCanvas) return feltCanvas;
   const N = 96;
   const c = canvasFactory(N, N);
   const g = c.getContext("2d")!;
@@ -315,8 +335,11 @@ function getFelt(ctx: CanvasRenderingContext2D) {
       }
     }
   }
-  feltPattern = ctx.createPattern(c, "repeat");
-  return feltPattern;
+  feltCanvas = c;
+  return c;
+}
+function getFelt(ctx: CanvasRenderingContext2D) {
+  return patternFrom(feltPatterns, ctx, getFeltTile);
 }
 /** anisotropic wood: long flowing grain lines, growth rings that drift, pores, a clear-coat sheen row */
 function woodTile(vertical: boolean) {
@@ -360,21 +383,15 @@ function woodTile(vertical: boolean) {
   return c;
 }
 function getWood(ctx: CanvasRenderingContext2D) {
-  if (woodPattern) return woodPattern;
-  woodPattern = ctx.createPattern(woodTile(false), "repeat");
-  return woodPattern;
+  return patternFrom(woodPatternsH, ctx, () => (woodCanvasH ||= woodTile(false)));
 }
-let woodVPattern: CanvasPattern | null = null;
 function getWoodV(ctx: CanvasRenderingContext2D) {
-  if (woodVPattern) return woodVPattern;
-  woodVPattern = ctx.createPattern(woodTile(true), "repeat");
-  return woodVPattern;
+  return patternFrom(woodPatternsV, ctx, () => (woodCanvasV ||= woodTile(true)));
 }
 
-let grainPattern: CanvasPattern | null = null;
 /** Extremely faint lengthwise grain of ivory / acrylic – felt, never seen. */
-function getGrain(ctx: CanvasRenderingContext2D) {
-  if (grainPattern) return grainPattern;
+function getGrainTile(): AnyCanvas {
+  if (grainCanvas) return grainCanvas;
   const W = 96;
   const H = 192;
   const c = canvasFactory(W, H);
@@ -394,8 +411,11 @@ function getGrain(ctx: CanvasRenderingContext2D) {
     g.fillStyle = `rgba(90,64,30,${0.05 + hash(i * 2.9) * 0.07})`;
     g.fillRect(hash(i * 7.7) * W, hash(i * 4.1) * H, 1, 1 + hash(i) * 3);
   }
-  grainPattern = ctx.createPattern(c, "repeat");
-  return grainPattern;
+  grainCanvas = c;
+  return c;
+}
+function getGrain(ctx: CanvasRenderingContext2D) {
+  return patternFrom(grainPatterns, ctx, getGrainTile);
 }
 
 /* --------------------------- static background cache --------------------------- */
@@ -505,7 +525,8 @@ function buildBackground(L: Layout, s: RenderSettings, dpr: number): AnyCanvas {
 
 /* -------------------------------- labels -------------------------------- */
 
-const DEGREES = ["1", "♭2", "2", "♭3", "3", "4", "♯4", "5", "♭6", "6", "♭7", "7"];
+const DEGREES_SHARP = ["1", "♯1", "2", "♯2", "3", "4", "♯4", "5", "♯5", "6", "♯6", "7"];
+const DEGREES_FLAT = ["1", "♭2", "2", "♭3", "3", "4", "♭5", "5", "♭6", "6", "♭7", "7"];
 function noteLabel(n: NoteEvent, s: RenderSettings, song: Song): string {
   switch (s.noteLabelMode) {
     case "fingering":
@@ -513,12 +534,32 @@ function noteLabel(n: NoteEvent, s: RenderSettings, song: Song): string {
     case "noteName":
       return noteName(n.midi, s.useFlats, false);
     case "solfege":
-      return (s.useFlats ? SOLFEGE_FLAT : SOLFEGE)[n.midi % 12];
+      return (s.useFlats ? SOLFEGE_FLAT : SOLFEGE)[((n.midi % 12) + 12) % 12];
     case "scaleDegree": {
-      const tonic = (((7 * song.keySig.sharps) % 12) + 12) % 12;
-      const t = song.keySig.minor ? (tonic + 9) % 12 : tonic;
-      return DEGREES[(n.midi - t + 120) % 12];
+      const kEst = s.analysis.localKey ? keyAt(song, n.start) : song.key;
+      const deg = (kEst.minor || s.useFlats) ? DEGREES_FLAT : DEGREES_SHARP;
+      return deg[(n.midi - kEst.tonic + 120) % 12];
     }
+    default:
+      return "";
+  }
+}
+
+export function formatKeyLabel(midi: number, keyIdx: number, mode: RenderSettings["keyLabelMode"], useFlats: boolean): string {
+  const black = isBlack(midi);
+  const pc = ((midi % 12) + 12) % 12;
+  const oct = Math.floor(midi / 12) - 1;
+  switch (mode) {
+    case "onlyC":
+      if (pc === 0) return `C${oct}`;
+      if (keyIdx === 0) return "A0";
+      return "";
+    case "allWhite":
+      return !black ? noteName(midi, useFlats, false) + (pc === 0 ? String(oct) : "") : "";
+    case "all88":
+      return noteName(midi, useFlats, false) + (pc === 0 || keyIdx === 0 ? String(oct) : "");
+    case "solfege":
+      return !black ? (useFlats ? SOLFEGE_FLAT : SOLFEGE)[pc] : "";
     default:
       return "";
   }
@@ -531,6 +572,7 @@ export interface FrameOptions {
   height: number;
   dpr: number;
   hitEps?: number; // strike tolerance in seconds (half a video frame when exporting)
+  tailOutSeconds?: number; // outro tail duration (defaults to 3.0s smooth deceleration + rest)
 }
 
 export interface FrameStats {
@@ -579,7 +621,9 @@ export function drawFrame(ctx: CanvasRenderingContext2D, song: Song, t: number, 
   ctx.drawImage(bg.canvas, 0, 0, W, laneH);
 
   const fall = s.noteFallSeconds;
-  const yOf = (time: number) => laneH - ((time - t) / fall) * laneH;
+  const outro = computeOutroState(t, song.duration, o.tailOutSeconds ?? DEFAULT_OUTRO_SECONDS);
+  const scrollT = outro.scrollTime;
+  const yOf = (time: number) => laneH - ((time - scrollT) / fall) * laneH;
   const muted = s.mutedTracks.length ? new Set(s.mutedTracks) : null;
   const handOk = (n: NoteEvent) =>
     (s.activeHandFilter === "both" || (s.activeHandFilter === "right" ? n.hand === "R" : n.hand === "L")) && !(muted && muted.has(n.track));
@@ -591,10 +635,10 @@ export function drawFrame(ctx: CanvasRenderingContext2D, song: Song, t: number, 
     ctx.globalCompositeOperation = "lighter";
     for (let i = 0; i < d.count; i++) {
       const sp = (0.012 + hash(i * 5.3) * 0.03) * d.speed;
-      const x = (hash(i * 1.7) * W + Math.sin(t * d.speed * (0.2 + hash(i) * 0.3) + i) * 26 * u + W) % W;
-      const y = ((((hash(i * 3.9) - t * sp) % 1) + 1) % 1) * laneH;
+      const x = (hash(i * 1.7) * W + Math.sin(scrollT * d.speed * (0.2 + hash(i) * 0.3) + i) * 26 * u + W) % W;
+      const y = ((((hash(i * 3.9) - scrollT * sp) % 1) + 1) % 1) * laneH;
       const r = (0.5 + hash(i * 8.1) * 1.4) * u * d.size;
-      const a = (0.1 + 0.25 * (0.5 + 0.5 * Math.sin(t * d.speed * (0.6 + hash(i * 2.2)) + i * 3))) * clamp((laneH - y) / (laneH * 0.4) + 0.2, 0, 1) * d.alpha;
+      const a = (0.1 + 0.25 * (0.5 + 0.5 * Math.sin(scrollT * d.speed * (0.6 + hash(i * 2.2)) + i * 3))) * clamp((laneH - y) / (laneH * 0.4) + 0.2, 0, 1) * d.alpha;
       const dg = ctx.createRadialGradient(x, y, 0, x, y, r * 3);
       dg.addColorStop(0, rgba(col.dust, a));
       dg.addColorStop(1, rgba(col.dust, 0));
@@ -614,20 +658,20 @@ export function drawFrame(ctx: CanvasRenderingContext2D, song: Song, t: number, 
     ctx.fillRect(0, laneH * 0.55, W, laneH * 0.45);
   }
 
-  /* measure & beat lines */
+  /* measure, beat & blank outro lines */
   ctx.save();
   ctx.beginPath();
   ctx.rect(0, 0, W, laneH);
   ctx.clip();
-  const tTop = t + fall;
+  const tTop = scrollT + fall;
+  const ms = song.measures;
   if (s.showMeasureLines || s.showBeatLines) {
-    const ms = song.measures;
-    // binary search for first measure with time >= t - small
+    // binary search for first measure with time >= scrollT - small
     let a = 0;
     let b = ms.length;
     while (a < b) {
       const m = (a + b) >> 1;
-      if (ms[m].time < t - 1e-6) a = m + 1;
+      if (ms[m].time < scrollT - 1e-6) a = m + 1;
       else b = m;
     }
     ctx.textBaseline = "alphabetic";
@@ -638,7 +682,7 @@ export function drawFrame(ctx: CanvasRenderingContext2D, song: Song, t: number, 
       if (m.time > tTop && (m.beats[0] ?? Infinity) > tTop) break;
       if (s.showBeatLines && ln.beatAlpha > 0) {
         for (const bt of m.beats) {
-          if (bt < t || bt > tTop) continue;
+          if (bt < scrollT || bt > tTop || bt > song.duration + 1e-4) continue;
           const y = Math.round(yOf(bt)) + 0.5;
           ctx.strokeStyle = rgba(col.beatLine, ln.beatAlpha);
           ctx.lineWidth = Math.max(1, 0.9 * u);
@@ -648,7 +692,7 @@ export function drawFrame(ctx: CanvasRenderingContext2D, song: Song, t: number, 
           ctx.stroke();
         }
       }
-      if (s.showMeasureLines && m.time >= t - 1e-6 && m.time <= tTop) {
+      if (s.showMeasureLines && m.time >= scrollT - 1e-6 && m.time <= tTop && m.time <= song.duration + 1e-4) {
         const y = Math.round(yOf(m.time)) + 0.5;
         const lg = ctx.createLinearGradient(0, 0, W, 0);
         lg.addColorStop(0, rgba(col.measureLine, ln.measureAlpha));
@@ -667,6 +711,31 @@ export function drawFrame(ctx: CanvasRenderingContext2D, song: Song, t: number, 
           ctx.fillText(String(m.number), 12 * u, y - 5 * u);
         }
       }
+    }
+  }
+  // Smooth blank horizontal outro guide lines after song.duration (no beat ticks, no bar numbers):
+  // glide downward cleanly for 2s to a smooth stop, then rest stationary for 1s.
+  if (s.showMeasureLines && outro.tailDuration > 0 && tTop > song.duration + 1e-4) {
+    const lastMs = ms.length ? ms[ms.length - 1] : null;
+    const endBpm = Math.max(40, tempoAt(song, song.duration).bpm);
+    const nomStep = lastMs ? (60 / endBpm) * (lastMs.numerator || 4) : 1.6;
+    const step = clamp(nomStep, 0.75, 2.2);
+    let lineT = lastMs && lastMs.time <= song.duration + 1e-4 ? lastMs.time + step : song.duration + step * 0.5;
+    while (lineT <= song.duration + 1e-4) lineT += step;
+    const alphaOutro = ln.measureAlpha * (outro.isStopped ? 0.72 : 0.86);
+    for (let guard = 0; lineT <= tTop + 1e-4 && guard < 40; lineT += step, guard++) {
+      if (lineT < scrollT - 1e-6) continue;
+      const y = Math.round(yOf(lineT)) + 0.5;
+      const lg = ctx.createLinearGradient(0, 0, W, 0);
+      lg.addColorStop(0, rgba(col.measureLine, alphaOutro));
+      lg.addColorStop(0.5, rgba(col.measureLine, alphaOutro * 0.53));
+      lg.addColorStop(1, rgba(col.measureLine, alphaOutro));
+      ctx.strokeStyle = lg;
+      ctx.lineWidth = Math.max(1, 1.3 * u * ln.measureWidth);
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(W, y);
+      ctx.stroke();
     }
   }
 
@@ -1117,19 +1186,19 @@ export function drawFrame(ctx: CanvasRenderingContext2D, song: Song, t: number, 
 
   /* HUD */
   const tp = tempoAt(song, Math.max(0, t));
-  const bt = beatAt(song, t);
-  const measure = measureAt(song, t);
+  const bt = beatAt(song, outro.inOutro ? song.duration : t);
+  const measure = outro.inOutro ? 0 : measureAt(song, t);
   const kEst = s.analysis.localKey ? keyAt(song, t) : song.key;
-  const activeBpm = t >= 0 && measure > 0 ? bt.beatBpm : tp.bpm;
+  const activeBpm = t >= 0 && (measure > 0 || outro.inOutro) ? bt.beatBpm : tp.bpm;
   if (s.hud.opacity > 0 && s.showHudMetadata) {
     ctx.save();
     ctx.globalAlpha = s.hud.opacity;
-    drawHud(ctx, L, s, song, activeBpm, bt.beat, bt.beatCount, bt.phase, kEst.name, pedal && s.showSustainPedal, measure);
+    drawHud(ctx, L, s, song, activeBpm, outro.inOutro ? 0 : bt.beat, bt.beatCount, outro.inOutro ? 1 : bt.phase, kEst.name, pedal && s.showSustainPedal, measure, outro.inOutro, outro.isStopped);
     ctx.restore();
   }
 
   applyPost(ctx, W, H, dpr, s.post, t);
-  return { bpm: activeBpm, beat: bt.beat, beatCount: bt.beatCount, keyName: kEst.name, measure, pedal, active: activeCount };
+  return { bpm: activeBpm, beat: outro.inOutro ? 0 : bt.beat, beatCount: bt.beatCount, keyName: kEst.name, measure, pedal, active: activeCount };
 }
 
 /* --------------------------------- keys --------------------------------- */
@@ -1462,23 +1531,7 @@ function drawKeys(ctx: CanvasRenderingContext2D, L: Layout, s: RenderSettings, k
       const midi = k + 21;
       const black = isBlack(midi);
       const pc = midi % 12;
-      const oct = Math.floor(midi / 12) - 1;
-      let txt = "";
-      switch (s.keyLabelMode) {
-        case "onlyC":
-          if (pc === 0) txt = `C${oct}`;
-          else if (k === 0) txt = "A0";
-          break;
-        case "allWhite":
-          if (!black) txt = noteName(midi, s.useFlats, false) + (pc === 0 ? String(oct) : "");
-          break;
-        case "all88":
-          txt = noteName(midi, s.useFlats, false) + (pc === 0 || k === 0 ? String(oct) : "");
-          break;
-        case "solfege":
-          if (!black) txt = SOLFEGE[pc];
-          break;
-      }
+      const txt = formatKeyLabel(midi, k, s.keyLabelMode, s.useFlats);
       if (!txt) continue;
       if (black) {
         if (L.kw[k] < 9) continue;
@@ -1709,6 +1762,8 @@ function drawHud(
   scaleName: string,
   pedal: boolean,
   measure: number,
+  inOutro = false,
+  isStopped = false,
 ) {
   const u = L.u * s.hud.scale;
   const col = s.colors;
@@ -1732,7 +1787,14 @@ function drawHud(
 
   // Measure flat archival brass-plaque telemetry row (no static pills)
   const tempoText = `♩ = ${Math.round(bpm)}`;
-  const beatText = measure > 0 ? `m. ${measure} · b. ${beat}/${beatCount}` : `Intro · ${beatCount}/4`;
+  const ts0 = song.timeSigs[0] ?? { numerator: 4, denominator: 4 };
+  const beatText = inOutro
+    ? isStopped
+      ? "Outro · End"
+      : "Outro"
+    : measure > 0
+      ? `m. ${measure} · b. ${beat}/${beatCount}`
+      : `Intro · ${ts0.numerator}/${ts0.denominator}`;
   const showScale = s.analysis.showKeyChip && (song.key.confidence >= 0.2 || !!song.filenameKeyHint || !!song.fileKeySig);
   const scaleText = showScale ? scaleName : "";
   const pedText = pedal ? "PED" : "";
@@ -2016,7 +2078,7 @@ function applyFilmLook(ctx: CanvasRenderingContext2D, pw: number, ph: number, dp
     ctx.globalCompositeOperation = "source-over";
   }
   if (p.grain > 0) {
-    const pat = ctx.createPattern(getFilmNoise(), "repeat");
+    const pat = patternFrom(filmPatterns, ctx, getFilmNoise);
     if (pat) {
       // a new, deterministic offset every video frame (24 fps "film" cadence keeps it cinematic, not buzzy)
       const f = Math.floor(Math.max(0, t) * 24);

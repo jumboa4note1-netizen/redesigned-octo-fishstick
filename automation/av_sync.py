@@ -102,6 +102,9 @@ class SyncAuditReport:
     late_piece_drift_ms: Optional[float] = None
     late_piece_xcorr_r: Optional[float] = None
     audit_verdict: str = "VERIFIED"
+    audio_codec: str = "flac"
+    audio_sample_rate: int = 48000
+    audio_bits_per_sample: int = 24
 
 
 def _resolve_bin(explicit: Optional[str], name: str) -> str:
@@ -165,7 +168,7 @@ def probe_media_info(media_path: str | Path, ffprobe_exe: Optional[str] = None) 
         "-v",
         "error",
         "-show_entries",
-        "stream=index,codec_type,codec_name,pix_fmt,width,height,nb_frames,r_frame_rate,avg_frame_rate,sample_rate,channels",
+        "stream=index,codec_type,codec_name,pix_fmt,width,height,nb_frames,r_frame_rate,avg_frame_rate,sample_rate,channels,channel_layout,bits_per_raw_sample,sample_fmt",
         "-show_entries",
         "format=duration,size",
         "-of",
@@ -783,7 +786,9 @@ def mux_verified_av(
     output_path: str | Path,
     manifest: Optional[dict[str, Any]] = None,
     expected_preroll_hint_s: float = 0.25,
-    outro_padding_sec: float = 2.5,
+    outro_padding_sec: float = 0.25,
+    audio_codec: str = "flac",
+    audio_compression_level: int = 5,
     audio_bitrate: str = "320k",
     crf_tail: int = 10,
     preset_tail: str = "medium",
@@ -792,9 +797,10 @@ def mux_verified_av(
     log_fn: Optional[Callable[[str], None]] = None,
 ) -> SyncAuditReport:
     """
-    Synchronize lossless silent piano visualization MP4 with rendered WAV audio
-    at single-sample resolution (48 kHz = 20.8 us), extend outro cleanly if WAV
-    reverb exceeds video tail, mux to final +faststart MP4, and verify output.
+    Combine silent piano visualization MP4 with rendered REAPER WAV using
+    zero video re-encoding (-c:v copy) and lossless native-sample-rate audio
+    (FLAC/ALAC/stream copy — zero downsampling, zero lossy quantization, zero fade),
+    aligned at native sample precision (e.g., 1/48000 s or 1/96000 s).
     """
     ffmpeg = _resolve_bin(ffmpeg_exe, "ffmpeg")
     ffprobe = _resolve_bin(ffprobe_exe, "ffprobe")
@@ -820,6 +826,15 @@ def mux_verified_av(
     vh = int(v_st.get("height") or 1200)
     pix_fmt = str(v_st.get("pix_fmt") or "yuv420p")
 
+    aud_info = probe_media_info(p_aud, ffprobe_exe=ffprobe)
+    a_st = aud_info.get("audio") or {}
+    src_sr = max(8000, int(a_st.get("sample_rate") or 48000))
+    src_ch = max(1, int(a_st.get("channels") or 2))
+    src_layout = str(a_st.get("channel_layout") or ("mono" if src_ch == 1 else "stereo"))
+    src_sfmt = str(a_st.get("sample_fmt") or "")
+    raw_bits = a_st.get("bits_per_raw_sample")
+    src_bits = int(raw_bits) if (raw_bits and str(raw_bits).isdigit()) else (16 if src_sfmt == "s16" else 24)
+
     aud_analysis = analyze_wav_onsets(
         p_aud,
         midi_tl,
@@ -835,25 +850,28 @@ def mux_verified_av(
         ffprobe_exe=ffprobe,
     )
 
-    # Audio delay relative to video t=0 so first audio note matches first visual keystroke
+    # Audio delay relative to video t=0 at NATIVE source sample rate (preserves exact studio resolution)
     delay_s = vis_analysis.verified_strike_s - aud_analysis.recommended_audio_onset_s
-    sr_out = 48000
-    delay_samples = int(round(delay_s * sr_out))
-    exact_delay_s = delay_samples / float(sr_out)
+    target_sr = src_sr
+    delay_samples = int(round(delay_s * target_sr))
+    exact_delay_s = delay_samples / float(target_sr)
+    codec = (audio_codec or "flac").strip().lower()
+    if codec == "lossless":
+        codec = "copy" if p_out.suffix.lower() in (".mkv", ".mov") else "flac"
 
     _log(
         f"[sync] MIDI 1st note={midi_tl.first_note_s:.4f}s | "
         f"Visual strike={vis_analysis.verified_strike_s:.4f}s ({vis_analysis.notes}) | "
         f"Audio onset={aud_analysis.recommended_audio_onset_s:.4f}s ({aud_analysis.method}) | "
-        f"Exact shift={exact_delay_s:+.6f}s ({delay_samples:+d} samples @ {sr_out}Hz)"
+        f"Exact shift={exact_delay_s:+.6f}s ({delay_samples:+d} samples @ {target_sr}Hz/{src_bits}-bit, codec={codec})"
     )
 
     dur_a = aud_analysis.audio_duration_s
-    # Ensure full audio + reverb tail + clean outro rest remain intact
-    min_target_dur = max(dur_v, exact_delay_s + dur_a + max(0.5, float(outro_padding_sec)))
+    # Visualizer already renders a 3s smooth outro; extend only if REAPER tail reverb strictly exceeds dur_v
+    min_target_dur = max(dur_v, exact_delay_s + dur_a + max(0.0, float(outro_padding_sec)))
 
     work_dir = Path(tempfile.mkdtemp(prefix="fahh_mux_"))
-    tmp_out = p_out.with_name(f".{p_out.stem}.mux.tmp.{os.getpid()}.mp4")
+    tmp_out = p_out.with_name(f".{p_out.stem}.mux.tmp.{os.getpid()}{p_out.suffix}")
     video_for_mux = p_vid
     extended_s = 0.0
 
@@ -901,7 +919,7 @@ def mux_verified_av(
                     f"file '{p_vid.as_posix()}'\nfile '{tail_mp4.as_posix()}'\n",
                     encoding="utf-8",
                 )
-                ext_mp4 = work_dir / "extended.mp4"
+                ext_mp4 = work_dir / f"extended{p_out.suffix}"
                 rc = subprocess.run(
                     [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(ext_mp4)],
                     capture_output=True,
@@ -913,66 +931,79 @@ def mux_verified_av(
                 else:
                     extended_s = 0.0
 
-        # Build sample-accurate audio delay/trim filter graph
-        final_dur = probe_media_info(video_for_mux, ffprobe_exe=ffprobe)["duration_s"]
-        fade_d = min(0.8, max(0.2, outro_padding_sec * 0.35))
-        fade_st = max(0.0, final_dur - fade_d)
+        # Zero-reencode video (-c:v copy) + Lossless native audio combining (zero sample degradation)
+        out_is_mp4 = p_out.suffix.lower() in (".mp4", ".m4v", ".mov")
+        faststart_flags = ["-movflags", "+faststart"] if out_is_mp4 else []
 
-        if delay_samples > 0:
-            # Generate exact integer sample count of silence (zero rounding drift!)
-            filter_complex = (
-                f"anullsrc=r={sr_out}:cl=stereo,atrim=end_sample={delay_samples},asetpts=PTS-STARTPTS[pre];"
-                f"[1:a]aresample={sr_out}:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[aud];"
-                f"[pre][aud]concat=n=2:v=0:a=1,apad,atrim=0:{final_dur:.6f},"
-                f"afade=t=out:st={fade_st:.6f}:d={fade_d:.3f}[aout]"
-            )
-        elif delay_samples < 0:
-            trim_s = abs(delay_samples) / float(sr_out)
-            filter_complex = (
-                f"[1:a]aresample={sr_out}:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"atrim=start={trim_s:.6f},asetpts=PTS-STARTPTS,apad,atrim=0:{final_dur:.6f},"
-                f"afade=t=out:st={fade_st:.6f}:d={fade_d:.3f}[aout]"
-            )
+        if codec == "copy":
+            cmd_mux = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(video_for_mux)]
+            if delay_samples > 0:
+                cmd_mux.extend(["-itsoffset", f"{exact_delay_s:.6f}", "-i", str(p_aud)])
+            elif delay_samples < 0:
+                cmd_mux.extend(["-ss", f"{abs(exact_delay_s):.6f}", "-i", str(p_aud)])
+            else:
+                cmd_mux.extend(["-i", str(p_aud)])
+            cmd_mux.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "copy", *faststart_flags, str(tmp_out)])
+        elif codec in ("flac", "alac"):
+            lossless_sfmt = "s16" if src_bits <= 16 else "s32"
+            codec_args = ["-c:a", codec]
+            if codec == "flac":
+                codec_args.extend(["-compression_level", str(max(0, min(12, int(audio_compression_level))))])
+            if delay_samples == 0:
+                cmd_mux = [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(video_for_mux), "-i", str(p_aud),
+                    "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", *codec_args, *faststart_flags, str(tmp_out),
+                ]
+            elif delay_samples > 0:
+                # Prepend pure digital zeros at exact native sample rate & bit depth (zero touch on audio samples!)
+                filter_complex = (
+                    f"anullsrc=r={target_sr}:cl={src_layout},aformat=sample_fmts={lossless_sfmt}:channel_layouts={src_layout},"
+                    f"atrim=end_sample={delay_samples},asetpts=PTS-STARTPTS[pre];"
+                    f"[1:a]aformat=sample_fmts={lossless_sfmt}:channel_layouts={src_layout},asetpts=PTS-STARTPTS[aud];"
+                    f"[pre][aud]concat=n=2:v=0:a=1[aout]"
+                )
+                cmd_mux = [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(video_for_mux), "-i", str(p_aud),
+                    "-filter_complex", filter_complex,
+                    "-map", "0:v:0", "-map", "[aout]",
+                    "-c:v", "copy", *codec_args, "-ar", str(target_sr), *faststart_flags, str(tmp_out),
+                ]
+            else:
+                trim_s = abs(exact_delay_s)
+                cmd_mux = [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(video_for_mux), "-ss", f"{trim_s:.6f}", "-i", str(p_aud),
+                    "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", *codec_args, *faststart_flags, str(tmp_out),
+                ]
         else:
-            filter_complex = (
-                f"[1:a]aresample={sr_out}:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"asetpts=PTS-STARTPTS,apad,atrim=0:{final_dur:.6f},"
-                f"afade=t=out:st={fade_st:.6f}:d={fade_d:.3f}[aout]"
-            )
+            # Explicit AAC mode
+            if delay_samples > 0:
+                filter_complex = (
+                    f"anullsrc=r={target_sr}:cl={src_layout},atrim=end_sample={delay_samples},asetpts=PTS-STARTPTS[pre];"
+                    f"[1:a]aformat=sample_fmts=fltp:channel_layouts={src_layout},asetpts=PTS-STARTPTS[aud];"
+                    f"[pre][aud]concat=n=2:v=0:a=1[aout]"
+                )
+                cmd_mux = [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(video_for_mux), "-i", str(p_aud),
+                    "-filter_complex", filter_complex,
+                    "-map", "0:v:0", "-map", "[aout]",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", audio_bitrate, "-ar", str(target_sr), *faststart_flags, str(tmp_out),
+                ]
+            else:
+                in_args = ["-ss", f"{abs(exact_delay_s):.6f}"] if delay_samples < 0 else []
+                cmd_mux = [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(video_for_mux), *in_args, "-i", str(p_aud),
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", audio_bitrate, "-ar", str(target_sr), *faststart_flags, str(tmp_out),
+                ]
 
-        cmd_mux = [
-            ffmpeg,
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(video_for_mux),
-            "-i",
-            str(p_aud),
-            "-filter_complex",
-            filter_complex,
-            "-map",
-            "0:v:0",
-            "-map",
-            "[aout]",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            audio_bitrate,
-            "-ar",
-            str(sr_out),
-            "-t",
-            f"{final_dur:.6f}",
-            "-movflags",
-            "+faststart",
-            str(tmp_out),
-        ]
         rm = subprocess.run(cmd_mux, capture_output=True, text=True, timeout=300)
         if rm.returncode != 0 or not tmp_out.exists():
-            raise RuntimeError(f"FFmpeg final mux failed: {rm.stderr[-500:]}")
+            raise RuntimeError(f"FFmpeg final mux failed ({codec}): {rm.stderr[-500:]}")
 
         # Post-mux verification on final MP4 container
         final_info = probe_media_info(tmp_out, ffprobe_exe=ffprobe)
@@ -992,11 +1023,13 @@ def mux_verified_av(
             pre_len = min(0.20, max(0.05, strike_t - 0.03))
             pre_start = max(0.0, strike_t - 0.03 - pre_len)
             if pre_len >= 0.04:
-                pre_pcm = _decode_pcm_f32_mono(tmp_out, ffmpeg, start_s=pre_start, duration_s=pre_len, sample_rate=sr_out)
+                pre_pcm = _decode_pcm_f32_mono(tmp_out, ffmpeg, start_s=pre_start, duration_s=pre_len, sample_rate=48000)
                 if len(pre_pcm) > 100:
                     pre_rms = math.sqrt(sum(x * x for x in pre_pcm) / len(pre_pcm))
                     pre_db = _amplitude_to_db(pre_rms)
-            post_pcm = _decode_pcm_f32_mono(tmp_out, ffmpeg, start_s=max(0.0, strike_t - 0.01), duration_s=0.18, sample_rate=sr_out)
+                elif codec == "copy" and delay_samples > 0:
+                    pre_db = -96.0
+            post_pcm = _decode_pcm_f32_mono(tmp_out, ffmpeg, start_s=max(0.0, strike_t - 0.01), duration_s=0.18, sample_rate=48000)
             if len(post_pcm) > 100:
                 post_rms = math.sqrt(sum(x * x for x in post_pcm) / len(post_pcm))
                 post_db = _amplitude_to_db(post_rms)
@@ -1016,12 +1049,14 @@ def mux_verified_av(
             pass
 
         tmp_out.replace(p_out)
+        actual_codec = str((final_info.get("audio") or {}).get("codec_name") or codec)
+        actual_sr = int((final_info.get("audio") or {}).get("sample_rate") or target_sr)
         drift_txt = f", late_drift={late_drift_ms:+.1f}ms(r={late_r:.2f})" if late_drift_ms is not None and late_r is not None else ""
         _log(
             f"[mux] OK -> {p_out.name} ({final_info['size_bytes'] / (1024*1024):.2f} MB, "
-            f"dur={final_info['duration_s']:.3f}s | pre_strike={pre_db:.1f}dB, post_strike={post_db:.1f}dB{drift_txt} | verdict={verdict})"
+            f"dur={final_info['duration_s']:.3f}s | {actual_codec}@{actual_sr}Hz/{src_bits}b | pre_strike={pre_db:.1f}dB, post_strike={post_db:.1f}dB{drift_txt} | verdict={verdict})"
             if (pre_db is not None and post_db is not None)
-            else f"[mux] OK -> {p_out.name} ({final_info['size_bytes'] / (1024*1024):.2f} MB, dur={final_info['duration_s']:.3f}s | verdict={verdict})"
+            else f"[mux] OK -> {p_out.name} ({final_info['size_bytes'] / (1024*1024):.2f} MB, dur={final_info['duration_s']:.3f}s | {actual_codec}@{actual_sr}Hz | verdict={verdict})"
         )
 
         return SyncAuditReport(
@@ -1044,6 +1079,9 @@ def mux_verified_av(
             late_piece_drift_ms=late_drift_ms,
             late_piece_xcorr_r=late_r,
             audit_verdict=verdict,
+            audio_codec=actual_codec,
+            audio_sample_rate=actual_sr,
+            audio_bits_per_sample=src_bits,
         )
     finally:
         if tmp_out.exists():

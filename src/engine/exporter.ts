@@ -105,7 +105,7 @@ export async function exportMp4(opts: ExportOptions): Promise<ExportResult> {
     for (let i = 0; i < total; i++) {
       if (signal?.aborted) throw new DOMException("Export cancelled", "AbortError");
       if (encError) throw encError;
-      drawFrame(ctx, song, midiTimeOfFrame(i, sync), settings, { width: sync.width, height: sync.height, dpr: 1, hitEps: 0.5 / sync.fps });
+      drawFrame(ctx, song, midiTimeOfFrame(i, sync), settings, { width: sync.width, height: sync.height, dpr: 1, hitEps: 0.5 / sync.fps, tailOutSeconds: sync.tailOutSeconds });
       const frame = new VideoFrame(canvas, { timestamp: Math.round((i * 1e6) / sync.fps), duration: frameDur });
       encoder.encode(frame, { keyFrame: i % keyEvery === 0 });
       frame.close();

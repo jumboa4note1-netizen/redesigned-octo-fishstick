@@ -140,7 +140,7 @@ export function ExportModal({
     return () => window.removeEventListener("keydown", k);
   }, [onClose, phase]);
 
-  const ffmpeg = `ffmpeg -i ${baseName}.mp4 -itsoffset ${m.synchronization.midiToVideoOffsetSeconds.toFixed(6)} -i audio.wav -c:v copy -c:a aac -b:a 320k muxed.mp4`;
+  const ffmpeg = `ffmpeg -i ${baseName}.mp4 -itsoffset ${m.synchronization.midiToVideoOffsetSeconds.toFixed(6)} -i audio.wav -c:v copy -c:a flac -compression_level 5 muxed.mp4`;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 animate-fade-in">
