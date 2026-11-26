@@ -32,10 +32,11 @@ import signal
 import sys
 import tempfile
 import time
+import traceback
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -44,6 +45,7 @@ from fahh_midi import FahhMidi, concat_mp4_chunks, verify_mp4  # noqa: E402
 from hf_temp_manager import (  # noqa: E402
     ResilientHfClient,
     TempLocation,
+    ensure_free_disk_bytes,
     sha256_file,
     song_checkpoint_id,
     utc_now,
@@ -117,114 +119,119 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         raise SystemExit("HF_TOKEN environment variable is required.")
 
     client = ResilientHfClient(token)
-    ist_date = ist_today_str()
-    daily_state = client.read_json_if_exists(args.source_repo, "logs/video_daily_state.json") or {}
-    if not isinstance(daily_state, dict):
-        daily_state = {}
+    try:
+        ist_date = ist_today_str()
+        daily_state, state_status = client.read_json_with_status(args.source_repo, "logs/video_daily_state.json")
+        if not isinstance(daily_state, dict):
+            if state_status == "corrupt":
+                print("[prepare] Warning: corrupted logs/video_daily_state.json ignored cleanly.", file=sys.stderr, flush=True)
+            daily_state = {}
 
-    cycle_id = args.cycle_id.strip() or f"cycle_{datetime.now(IST_TZ).strftime('%Y%m%d_%H%M%S')}"
-    videos_done_today = max(0, int(args.videos_done_today))
-    active_resume_song = args.continuation_song.strip()
+        cycle_id = args.cycle_id.strip() or f"cycle_{datetime.now(IST_TZ).strftime('%Y%m%d_%H%M%S')}"
+        videos_done_today = max(0, int(args.videos_done_today))
+        active_resume_song = args.continuation_song.strip()
 
-    # Check persistent daily quota if starting a fresh cycle (cron / unlinked dispatch)
-    if not args.cycle_id.strip() and not args.force_run_today:
-        if daily_state.get("ist_date") == ist_date:
-            remote_done = int(daily_state.get("videos_completed_today", 0) or 0)
-            videos_done_today = max(videos_done_today, remote_done)
-        if not active_resume_song and daily_state.get("in_progress_song"):
-            active_resume_song = str(daily_state["in_progress_song"])
+        # Check persistent daily quota if starting a fresh cycle (cron / unlinked dispatch)
+        if not args.cycle_id.strip() and not args.force_run_today:
+            if daily_state.get("ist_date") == ist_date:
+                remote_done = int(daily_state.get("videos_completed_today", 0) or 0)
+                videos_done_today = max(videos_done_today, remote_done)
+            if not active_resume_song and daily_state.get("in_progress_song"):
+                active_resume_song = str(daily_state["in_progress_song"])
 
-    if not args.force_run_today and videos_done_today >= args.max_videos_per_day:
+        if not args.force_run_today and videos_done_today >= args.max_videos_per_day:
+            print(
+                f"[prepare] Daily quota already reached ({videos_done_today}/{args.max_videos_per_day} for IST {ist_date}). Shutting down.",
+                flush=True,
+            )
+            set_github_outputs(
+                {
+                    "should_run": "false",
+                    "action": "DAILY_COMPLETE",
+                    "cycle_id": cycle_id,
+                    "videos_done_today": videos_done_today,
+                    "reason": "daily_quota_complete",
+                }
+            )
+            return 0
+
+        eligible, stats = client.scan_eligible_alphabetical(
+            args.source_repo,
+            wav_folder=args.wav_folder,
+            mp4_folder=args.mp4_folder,
+        )
         print(
-            f"[prepare] Daily quota already reached ({videos_done_today}/{args.max_videos_per_day} for IST {ist_date}). Shutting down.",
+            f"[prepare] HF scan '{args.source_repo}': total_midis={stats['total_midis']} | "
+            f"done_mp4={stats['already_has_mp4']} | waiting_for_wav={stats['waiting_for_wav']} | "
+            f"eligible_ready={stats['eligible_ready']}",
             flush=True,
         )
-        set_github_outputs(
-            {
-                "should_run": "false",
-                "action": "DAILY_COMPLETE",
-                "cycle_id": cycle_id,
-                "videos_done_today": videos_done_today,
-                "reason": "daily_quota_complete",
-            }
+
+        if not eligible:
+            print("[prepare] No alphabetical MIDI found with matching WAV and missing MP4.", flush=True)
+            set_github_outputs(
+                {
+                    "should_run": "false",
+                    "action": "NO_WORK",
+                    "cycle_id": cycle_id,
+                    "videos_done_today": videos_done_today,
+                    "reason": "no_eligible_midi_with_wav",
+                }
+            )
+            return 0
+
+        chosen = eligible[0]
+        if active_resume_song:
+            for it in eligible:
+                if it.source_midi_path == active_resume_song:
+                    chosen = it
+                    break
+
+        temp_loc = client.resolve_temp_storage(
+            source_repo=args.source_repo,
+            explicit_temp_repo=args.temp_repo,
+            allow_create_repo=not args.no_create_temp_repo,
         )
-        return 0
-
-    eligible, stats = client.scan_eligible_alphabetical(
-        args.source_repo,
-        wav_folder=args.wav_folder,
-        mp4_folder=args.mp4_folder,
-    )
-    print(
-        f"[prepare] HF scan '{args.source_repo}': total_midis={stats['total_midis']} | "
-        f"done_mp4={stats['already_has_mp4']} | waiting_for_wav={stats['waiting_for_wav']} | "
-        f"eligible_ready={stats['eligible_ready']}",
-        flush=True,
-    )
-
-    if not eligible:
-        print("[prepare] No alphabetical MIDI found with matching WAV and missing MP4.", flush=True)
-        set_github_outputs(
-            {
-                "should_run": "false",
-                "action": "NO_WORK",
-                "cycle_id": cycle_id,
-                "videos_done_today": videos_done_today,
-                "reason": "no_eligible_midi_with_wav",
-            }
+        print(
+            f"[prepare] Selected (#{videos_done_today + 1}/{args.max_videos_per_day}): "
+            f"MIDI='{chosen.source_midi_path}' + WAV='{chosen.source_wav_path}' -> '{chosen.target_mp4_path}'",
+            flush=True,
         )
-        return 0
+        print(f"[prepare] Temp storage: {temp_loc.note}", flush=True)
 
-    chosen = eligible[0]
-    if active_resume_song:
-        for it in eligible:
-            if it.source_midi_path == active_resume_song:
-                chosen = it
-                break
-
-    temp_loc = client.resolve_temp_storage(
-        source_repo=args.source_repo,
-        explicit_temp_repo=args.temp_repo,
-        allow_create_repo=not args.no_create_temp_repo,
-    )
-    print(
-        f"[prepare] Selected (#{videos_done_today + 1}/{args.max_videos_per_day}): "
-        f"MIDI='{chosen.source_midi_path}' + WAV='{chosen.source_wav_path}' -> '{chosen.target_mp4_path}'",
-        flush=True,
-    )
-    print(f"[prepare] Temp storage: {temp_loc.note}", flush=True)
-
-    plan = {
-        "generated_at_utc": utc_now(),
-        "ist_date": ist_date,
-        "cycle_id": cycle_id,
-        "videos_done_today": videos_done_today,
-        "max_videos_per_day": args.max_videos_per_day,
-        "source_repo": args.source_repo,
-        "wav_folder": args.wav_folder,
-        "mp4_folder": args.mp4_folder,
-        "chosen": asdict(chosen),
-        "temp_location": asdict(temp_loc),
-        "scan_stats": stats,
-    }
-    plan_path = Path(args.plan)
-    plan_path.parent.mkdir(parents=True, exist_ok=True)
-    plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
-
-    set_github_outputs(
-        {
-            "should_run": "true",
-            "action": "READY",
+        plan = {
+            "generated_at_utc": utc_now(),
+            "ist_date": ist_date,
             "cycle_id": cycle_id,
             "videos_done_today": videos_done_today,
-            "chosen_midi": chosen.source_midi_path,
-            "chosen_wav": chosen.source_wav_path,
-            "target_mp4": chosen.target_mp4_path,
-            "temp_repo": temp_loc.repo_id,
-            "temp_prefix": temp_loc.root_prefix,
+            "max_videos_per_day": args.max_videos_per_day,
+            "source_repo": args.source_repo,
+            "wav_folder": args.wav_folder,
+            "mp4_folder": args.mp4_folder,
+            "chosen": asdict(chosen),
+            "temp_location": asdict(temp_loc),
+            "scan_stats": stats,
         }
-    )
-    return 0
+        plan_path = Path(args.plan)
+        plan_path.parent.mkdir(parents=True, exist_ok=True)
+        plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+
+        set_github_outputs(
+            {
+                "should_run": "true",
+                "action": "READY",
+                "cycle_id": cycle_id,
+                "videos_done_today": videos_done_today,
+                "chosen_midi": chosen.source_midi_path,
+                "chosen_wav": chosen.source_wav_path,
+                "target_mp4": chosen.target_mp4_path,
+                "temp_repo": temp_loc.repo_id,
+                "temp_prefix": temp_loc.root_prefix,
+            }
+        )
+        return 0
+    finally:
+        client.close()
 
 
 # ---------------------------------------------------------------------- Mode: render
@@ -285,14 +292,23 @@ def cmd_render(args: argparse.Namespace) -> int:
     next_cooldown_s = 0
     videos_done_after = videos_done_today
     next_resume_song = midi_repo_path
+    completed_map_ref: dict[int, dict[str, Any]] = {}
+    staged_uploads_ref: list[tuple[str | Path, str]] = []
+    num_chunks_ref = 0
+    _save_checkpoint_fn: Optional[Callable[[str], None]] = None
+    browser_channel = args.channel.strip() or None if hasattr(args, "channel") else None
+    stall_timeout_s = float(getattr(args, "stall_timeout_sec", 180.0))
+    min_disk_bytes = int(max(0.2, float(getattr(args, "min_free_disk_gb", 2.5))) * (1024 ** 3))
 
     try:
+        free_b = ensure_free_disk_bytes(work_dir, min_disk_bytes, label="render workdir")
         log.log("=" * 72)
         log.log(f"PIANO VIDEO PIPELINE START | Cycle={cycle_id} | Video #{videos_done_today + 1}/{max_videos_per_day}")
         log.log(f"MIDI: {midi_repo_path}")
         log.log(f"WAV : {wav_repo_path}")
         log.log(f"OUT : {target_mp4_path}")
         log.log(f"TMP : {temp_loc.repo_id}/{song_prefix} ({temp_loc.note})")
+        log.log(f"DISK: {free_b / (1024 ** 3):.2f} GB free | StallWatchdog={stall_timeout_s:.0f}s")
         log.log("=" * 72)
 
         # 1. Download source MIDI locally
@@ -301,7 +317,7 @@ def cmd_render(args: argparse.Namespace) -> int:
         client.download_file(source_repo, midi_repo_path, local_midi, prefer_raw=True, expected_min_bytes=32)
 
         # 2. Boot deterministic headless Chromium + compute exact total frames & manifest
-        fm = FahhMidi(timeout_s=180, viewport=(args.width, args.height))
+        fm = FahhMidi(timeout_s=180, channel=browser_channel, viewport=(args.width, args.height), stall_timeout_s=stall_timeout_s)
         fm.start()
         if args.settings and Path(args.settings).exists():
             fm.load_settings(args.settings)
@@ -318,6 +334,7 @@ def cmd_render(args: argparse.Namespace) -> int:
         chunk_frames = max(fps, int(args.chunk_seconds) * fps)
         all_chunks = build_frame_chunks(total_frames, chunk_frames)
         num_chunks = len(all_chunks)
+        num_chunks_ref = num_chunks
 
         log.log(
             f"MIDI loaded: {song_info.get('displayTitle')} | Notes={song_info.get('noteCount')} | "
@@ -326,9 +343,11 @@ def cmd_render(args: argparse.Namespace) -> int:
         )
 
         # 3. Restore remote checkpoint from temp storage if compatible
-        ckpt = client.read_json_if_exists(temp_loc.repo_id, remote_ckpt_path)
-        completed_map: dict[int, dict[str, Any]] = {}
-        if (
+        ckpt, ckpt_status = client.read_json_with_status(temp_loc.repo_id, remote_ckpt_path)
+        completed_map = completed_map_ref
+        if ckpt_status == "corrupt":
+            log.log("Remote checkpoint.json was corrupted; starting clean chunk schedule.", err=True)
+        elif (
             isinstance(ckpt, dict)
             and ckpt.get("source_midi_path") == midi_repo_path
             and int(ckpt.get("total_frames", -1)) == total_frames
@@ -349,7 +368,7 @@ def cmd_render(args: argparse.Namespace) -> int:
 
         chunks_dir = work_dir / "chunks"
         chunks_dir.mkdir(parents=True, exist_ok=True)
-        staged_uploads: list[tuple[str | Path, str]] = []
+        staged_uploads = staged_uploads_ref
         chunk_times: list[float] = []
         avg_chunk_time = 0.0
 
@@ -389,6 +408,8 @@ def cmd_render(args: argparse.Namespace) -> int:
                 verify_first_path=True,
             )
             staged_uploads.clear()
+
+        _save_checkpoint_fn = _save_checkpoint_to_hf
 
         def _update_daily_status(status: str, progress_pct: float, extra: Optional[dict[str, Any]] = None) -> None:
             doc = client.read_json_if_exists(source_repo, "logs/video_daily_state.json") or {}
@@ -469,7 +490,7 @@ def cmd_render(args: argparse.Namespace) -> int:
                         fm.close()
                     except Exception:
                         pass
-                    fm = FahhMidi(timeout_s=180, viewport=(width, height))
+                    fm = FahhMidi(timeout_s=180, channel=browser_channel, viewport=(width, height), stall_timeout_s=stall_timeout_s)
                     fm.start()
                     if args.settings and Path(args.settings).exists():
                         fm.load_settings(args.settings)
@@ -554,14 +575,19 @@ def cmd_render(args: argparse.Namespace) -> int:
             if need_dl:
                 log.log(f"Downloading prior chunk {cidx + 1}/{num_chunks} from {temp_loc.repo_id}/{rec['remote_path']}...")
                 try:
-                    client.download_file(temp_loc.repo_id, rec["remote_path"], lp, prefer_raw=False, expected_min_bytes=512)
-                    if sha256_file(lp) != rec["sha256"]:
-                        raise RuntimeError(f"Checksum mismatch for chunk {cidx}")
+                    client.download_file(
+                        temp_loc.repo_id,
+                        rec["remote_path"],
+                        lp,
+                        prefer_raw=False,
+                        expected_min_bytes=512,
+                        expected_sha256=rec.get("sha256"),
+                    )
                     verify_mp4(lp, width, height, min_frames=exp_n, exact_frames=exp_n)
                 except Exception as dl_err:
                     log.log(f"Self-healing chunk {cidx + 1}/{num_chunks} ({dl_err}); re-rendering locally...", err=True)
                     lp.unlink(missing_ok=True)
-                    with FahhMidi(timeout_s=180, viewport=(width, height)) as heal_fm:
+                    with FahhMidi(timeout_s=180, channel=browser_channel, viewport=(width, height), stall_timeout_s=stall_timeout_s) as heal_fm:
                         if args.settings and Path(args.settings).exists():
                             heal_fm.load_settings(args.settings)
                         if args.preset:
@@ -716,12 +742,81 @@ def cmd_render(args: argparse.Namespace) -> int:
         ])
         return 0
 
+    except Exception as exc:
+        err_tb = traceback.format_exc()
+        log.log(f"FATAL PIPELINE ERROR: {type(exc).__name__}: {exc}\n{err_tb}", err=True)
+        saved_ckpt = False
+        if _save_checkpoint_fn is not None and (staged_uploads_ref or completed_map_ref):
+            try:
+                _save_checkpoint_fn("crash_recovery")
+                saved_ckpt = True
+            except Exception as ck_err:
+                log.log(f"Emergency checkpoint flush failed: {ck_err}", err=True)
+        try:
+            song_id = song_checkpoint_id(midi_repo_path)
+            err_doc = {
+                "failed_at_utc": utc_now(),
+                "cycle_id": cycle_id,
+                "ist_date": ist_date,
+                "source_midi_path": midi_repo_path,
+                "source_wav_path": wav_repo_path,
+                "target_mp4_path": target_mp4_path,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                "traceback": err_tb,
+                "checkpoint_saved": saved_ckpt,
+                "completed_chunks": len(completed_map_ref),
+                "total_chunks": num_chunks_ref,
+            }
+            err_file = work_dir / "error_report.json"
+            err_file.write_text(json.dumps(err_doc, indent=2), encoding="utf-8")
+            (Path(args.report_dir) / "error_report.json").write_text(json.dumps(err_doc, indent=2), encoding="utf-8")
+
+            daily_err: dict[str, Any] = {
+                "ist_date": ist_date,
+                "cycle_id": cycle_id,
+                "status": "FAILED_CHECKPOINTED" if saved_ckpt else "FAILED",
+                "in_progress_song": midi_repo_path if saved_ckpt else "",
+                "last_error": f"{type(exc).__name__}: {exc}"[:400],
+                "updated_at_utc": utc_now(),
+            }
+            prev_daily = client.read_json_if_exists(source_repo, "logs/video_daily_state.json")
+            if isinstance(prev_daily, dict) and (prev_daily.get("cycle_id") == cycle_id or prev_daily.get("ist_date") == ist_date):
+                prev_daily.update(daily_err)
+                daily_err = prev_daily
+            st_err = work_dir / "video_daily_state_err.json"
+            st_err.write_text(json.dumps(daily_err, indent=2), encoding="utf-8")
+
+            client.commit_files(
+                source_repo,
+                [
+                    (err_file, f"logs/mp4_errors/{song_id}.json"),
+                    (log_file, f"logs/mp4_logs/{song_id}_error.log"),
+                    (st_err, "logs/video_daily_state.json"),
+                ],
+                f"Record failure telemetry for {Path(midi_repo_path).name}",
+                verify_first_path=False,
+            )
+        except Exception as rep_err:
+            log.log(f"Could not upload failure telemetry to HF: {rep_err}", err=True)
+
+        append_step_summary([
+            f"## Pipeline Failure: `{Path(midi_repo_path).name}`",
+            f"- **Error:** `{type(exc).__name__}: {exc}`",
+            f"- **Checkpoint Preserved:** `{saved_ckpt}` ({len(completed_map_ref)}/{num_chunks_ref} chunks)",
+        ])
+        action = "FAILED"
+        next_cooldown_s = 0
+        videos_done_after = videos_done_today
+        raise
+
     finally:
         if fm:
             try:
                 fm.close()
             except Exception:
                 pass
+        client.close()
         log.close()
         try:
             if log_file.exists():
@@ -775,6 +870,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--outro-padding", type=float, default=2.5)
     ap.add_argument("--settings", default="")
     ap.add_argument("--preset", default="")
+    ap.add_argument("--channel", default="", help="Optional Playwright browser channel (chrome / msedge)")
+    ap.add_argument("--stall-timeout-sec", type=float, default=float(os.environ.get("FAHH_STALL_TIMEOUT_S", "180")))
+    ap.add_argument("--min-free-disk-gb", type=float, default=2.5, help="Minimum local disk headroom before rendering")
     ap.add_argument("--log-interval", type=float, default=float(os.environ.get("FAHH_LOG_INTERVAL_S", "300")))
 
     args = ap.parse_args(argv)

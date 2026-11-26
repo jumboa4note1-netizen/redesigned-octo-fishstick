@@ -51,6 +51,10 @@ on:
         type: boolean
         required: false
         default: false
+      stall_timeout_sec:
+        description: "Abort and retry stalled chunk if no frames arrive within N seconds (default: 180s)"
+        required: false
+        default: "180"
 
 concurrency:
   group: daily-piano-video-pipeline
@@ -69,6 +73,15 @@ jobs:
       target_mp4: ${{ steps.prep.outputs.target_mp4 }}
 
     steps:
+      - name: Validate secrets before setup
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::Repository secret HF_TOKEN is empty or missing. Configure Settings -> Secrets and variables -> Actions -> HF_TOKEN."
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -179,7 +192,8 @@ jobs:
             --fps 60 \
             --crf 10 \
             --preset-x264 slow \
-            --audio-bitrate 320k
+            --audio-bitrate 320k \
+            --stall-timeout-sec "${{ inputs.stall_timeout_sec || '180' }}"
 
       - name: Upload detailed render & AV-sync logs
         if: always()
@@ -239,6 +253,7 @@ jobs:
             -f "cooldown_between_videos_sec=${{ inputs.cooldown_between_videos_sec || '7200' }}"
             -f "videos_done_today=${DONE}"
             -f "cycle_id=${CYCLE_ID}"
+            -f "stall_timeout_sec=${{ inputs.stall_timeout_sec || '180' }}"
           )
           if [ -n "${{ inputs.temp_repo }}" ]; then
             ARGS+=(-f "temp_repo=${{ inputs.temp_repo }}")
@@ -246,4 +261,19 @@ jobs:
           if [ -n "${CONT_SONG}" ]; then
             ARGS+=(-f "continuation_song=${CONT_SONG}")
           fi
-          gh "${ARGS[@]}"
+
+          DISPATCH_OK=0
+          for attempt in 1 2 3 4 5; do
+            if gh "${ARGS[@]}"; then
+              DISPATCH_OK=1
+              echo "Dispatched next workflow run on attempt ${attempt}."
+              break
+            fi
+            SLEEP_S=$((attempt * 15))
+            echo "::warning::gh workflow dispatch attempt ${attempt}/5 failed; retrying in ${SLEEP_S}s..."
+            sleep "${SLEEP_S}"
+          done
+          if [ "$DISPATCH_OK" -ne 1 ]; then
+            echo "::error::Failed to dispatch continuation workflow run after 5 attempts."
+            exit 1
+          fi

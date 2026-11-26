@@ -320,29 +320,70 @@ export function createApi(c: Controller) {
       const cv = document.createElement("canvas");
       cv.width = w;
       cv.height = h;
-      const ctx = cv.getContext("2d", { alpha: false, willReadFrequently: true })!;
+      const ctx = cv.getContext("2d", { alpha: false, willReadFrequently: true });
+      if (!ctx) throw new Error("Failed to acquire 2D canvas context for lossless frame streaming.");
       const hitEps = 0.5 / sync.fps;
+      const chunkTotal = Math.max(0, end - start);
+      if (chunkTotal === 0) {
+        return {
+          manifest: buildManifest(song, sync),
+          renderedFrames: 0,
+          totalFrames: total,
+          startFrame: start,
+          endFrame: end,
+          width: w,
+          height: h,
+          fps: sync.fps,
+        };
+      }
       exporting = true;
+      // Double-buffered strictly ordered pipelining:
+      // Frame f renders on CPU canvas while frame (f - 1) POSTs to the localhost ffmpeg pipe.
+      // Awaiting the previous POST before starting fetch(f) preserves strict frame order with zero race.
+      let pendingPost: Promise<void> | null = null;
+      const sendFrame = async (frameIndex: number, rgba: Uint8ClampedArray): Promise<void> => {
+        const res = await fetch(`${o.endpoint}?frame=${frameIndex}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: rgba as unknown as BodyInit,
+        });
+        if (!res.ok) {
+          const detail = await res.text().catch(() => "");
+          throw new Error(`Frame sink HTTP ${res.status} at frame ${frameIndex}${detail ? `: ${detail.slice(0, 120)}` : ""}`);
+        }
+      };
       try {
         for (let f = start; f < end; f++) {
           drawFrame(ctx, song, midiTimeOfFrame(f, sync), doc.render, { width: w, height: h, dpr: 1, hitEps });
           const rgba = ctx.getImageData(0, 0, w, h).data;
-          const res = await fetch(`${o.endpoint}?frame=${f}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/octet-stream" },
-            body: rgba,
-          });
-          if (!res.ok) throw new Error(`Frame sink HTTP ${res.status} at frame ${f}`);
+          if (pendingPost) await pendingPost;
+          pendingPost = sendFrame(f, rgba);
+          const doneInChunk = f - start + 1;
           if ((f - start) % 120 === 0 || f === end - 1) {
             emit("fahhmidi-export-progress", {
-              frame: f + 1,
-              total: end,
-              pct: ((f + 1 - start) / Math.max(1, end - start)) * 100,
+              frame: doneInChunk,
+              globalFrame: f + 1,
+              total: chunkTotal,
+              globalTotal: total,
+              pct: (doneInChunk / chunkTotal) * 100,
               phase: "rendering",
             });
           }
         }
-        return { manifest: buildManifest(song, sync), renderedFrames: end - start, totalFrames: total, width: w, height: h, fps: sync.fps };
+        if (pendingPost) await pendingPost;
+        return {
+          manifest: buildManifest(song, sync),
+          renderedFrames: chunkTotal,
+          totalFrames: total,
+          startFrame: start,
+          endFrame: end,
+          width: w,
+          height: h,
+          fps: sync.fps,
+        };
+      } catch (err) {
+        if (pendingPost) await pendingPost.catch(() => {});
+        throw err;
       } finally {
         exporting = false;
       }

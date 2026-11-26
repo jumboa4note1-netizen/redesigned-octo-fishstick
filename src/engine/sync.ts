@@ -37,7 +37,7 @@ export function midiTimeOfFrame(frame: number, sync: SyncConfig) {
 }
 
 export function buildManifest(song: Song, sync: SyncConfig): SyncManifest {
-  const first = song.notes[0].start;
+  const first = song.notes[0]?.start ?? 0;
   const lastOff = song.duration;
   const off = sync.leadInSeconds;
   const frames = totalFrames(song, sync);

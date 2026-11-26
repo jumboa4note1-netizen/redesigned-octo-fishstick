@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import posixpath
+import shutil
 import sys
 import tempfile
 import threading
@@ -84,6 +85,19 @@ def sha256_file(path: str | Path) -> str:
                 break
             h.update(blk)
     return h.hexdigest()
+
+
+def ensure_free_disk_bytes(path: str | Path, min_bytes: int, *, label: str = "workdir") -> int:
+    """Verify sufficient local disk headroom before long render or concat operations."""
+    p = Path(path).resolve()
+    while not p.exists() and p.parent != p:
+        p = p.parent
+    usage = shutil.disk_usage(str(p))
+    if usage.free < min_bytes:
+        free_gb = usage.free / (1024 ** 3)
+        req_gb = min_bytes / (1024 ** 3)
+        raise RuntimeError(f"Insufficient disk space for {label}: {free_gb:.2f} GB free < {req_gb:.2f} GB required")
+    return int(usage.free)
 
 
 def with_retries(
@@ -150,6 +164,18 @@ class ResilientHfClient:
         self._http.headers.update({"User-Agent": "piano-video-studio/2.0"})
         if self.token:
             self._http.headers["Authorization"] = f"Bearer {self.token}"
+
+    def close(self) -> None:
+        try:
+            self._http.close()
+        except Exception:
+            pass
+
+    def __enter__(self) -> "ResilientHfClient":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
 
     def whoami_username(self) -> str:
         if not self.token:
@@ -371,10 +397,12 @@ class ResilientHfClient:
         revision: str = "main",
         prefer_raw: bool = True,
         expected_min_bytes: int = 1,
+        expected_sha256: Optional[str] = None,
     ) -> Path:
         """
         Resilient downloader avoiding CloudFront /resolve-cache 429s:
-        Tries `/raw/` first for Git blobs, switches automatically on LFS pointer to `/resolve/` / `hf_hub_download`.
+        Tries `/raw/` first for Git blobs, switches automatically on LFS pointer to `/resolve/` / `hf_hub_download`,
+        and optionally verifies SHA-256 inside the retry loop.
         """
         out = Path(dest_path)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -435,6 +463,12 @@ class ResilientHfClient:
                 if not tmp.exists() or tmp.stat().st_size < expected_min_bytes:
                     sz = tmp.stat().st_size if tmp.exists() else 0
                     raise RuntimeError(f"Downloaded file '{repo_path}' too small ({sz} < {expected_min_bytes})")
+                if expected_sha256:
+                    actual_sha = sha256_file(tmp)
+                    if actual_sha.lower() != expected_sha256.lower():
+                        raise RuntimeError(
+                            f"SHA-256 mismatch for '{repo_path}': got {actual_sha[:12]} != expected {expected_sha256[:12]}"
+                        )
                 tmp.replace(out)
                 return out
             except Exception:
@@ -443,13 +477,29 @@ class ResilientHfClient:
 
         return with_retries(_attempt_once, attempts=6, base_sleep=4.0, label=f"dl:{posixpath.basename(repo_path)}")
 
-    def read_json_if_exists(self, repo_id: str, repo_path: str) -> Any:
+    def read_json_with_status(self, repo_id: str, repo_path: str) -> tuple[Any, str]:
+        """
+        Read a JSON document from HF dataset distinguishing missing (404), corrupt JSON, and transient failures.
+        Returns `(data, status)` where status is `'ok'`, `'missing'`, or `'corrupt'`.
+        """
         try:
             with tempfile.TemporaryDirectory(prefix="hf_json_") as td:
                 p = self.download_file(repo_id, repo_path, Path(td) / "doc.json", prefer_raw=True, expected_min_bytes=2)
-                return json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            return None
+                try:
+                    return json.loads(p.read_text(encoding="utf-8")), "ok"
+                except json.JSONDecodeError as je:
+                    print(f"[hf-json] Corrupt JSON at '{repo_id}/{repo_path}': {je}", file=sys.stderr, flush=True)
+                    return None, "corrupt"
+        except Exception as exc:
+            msg = str(exc)
+            if "404" in msg or "Not Found" in msg or "EntryNotFound" in type(exc).__name__:
+                return None, "missing"
+            print(f"[hf-json] Could not read '{repo_id}/{repo_path}' ({exc})", file=sys.stderr, flush=True)
+            return None, "error"
+
+    def read_json_if_exists(self, repo_id: str, repo_path: str) -> Any:
+        doc, _ = self.read_json_with_status(repo_id, repo_path)
+        return doc
 
     def commit_files(
         self,

@@ -2,6 +2,7 @@
 """Comprehensive offline + real-ffmpeg E2E tests for the checkpointed synced video pipeline."""
 from __future__ import annotations
 
+import json as _json
 import math
 import os
 import shutil
@@ -9,6 +10,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -22,9 +25,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import av_sync as avs  # noqa: E402
 import daily_runner as dr  # noqa: E402
-from fahh_midi import concat_mp4_chunks, verify_mp4  # noqa: E402
+from fahh_midi import FahhMidi, _PipeServer, concat_mp4_chunks, verify_mp4  # noqa: E402
 from hf_temp_manager import (  # noqa: E402
     ResilientHfClient,
+    ensure_free_disk_bytes,
     map_midi_to_mp4_path,
     map_midi_to_wav_candidates,
 )
@@ -362,9 +366,18 @@ class VideoPipelineUnitAndE2ETests(unittest.TestCase):
                 p.write_bytes(data)
                 return p
 
+            def read_json_with_status(self, repo_id: str, repo_path: str):
+                raw = store.get(repo_id, {}).get(repo_path.lstrip("/"))
+                if raw is None:
+                    return None, "missing"
+                return _json.loads(raw.decode("utf-8")), "ok"
+
             def read_json_if_exists(self, repo_id: str, repo_path: str):
                 raw = store.get(repo_id, {}).get(repo_path.lstrip("/"))
                 return _json.loads(raw.decode("utf-8")) if raw else None
+
+            def close(self) -> None:
+                pass
 
             def commit_files(self, repo_id: str, files, commit_message: str, **kw):
                 for loc, dst in files:
@@ -536,6 +549,220 @@ class VideoPipelineUnitAndE2ETests(unittest.TestCase):
             dr.FahhMidi = orig_fm  # type: ignore
             dr.time.monotonic = orig_mono  # type: ignore
             os.environ.pop("GITHUB_OUTPUT", None)
+
+    def test_06_crash_recovery_saves_staged_chunks_and_error_report(self) -> None:
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe required for crash recovery test")
+
+        midi_bytes = _create_test_midi(self.tmp / "Crash_Test.mid", [0.25, 0.75, 1.25, 1.75]).read_bytes()
+        wav_bytes = _create_piano_like_wav(self.tmp / "Crash_Test.wav", [0.5, 1.0, 1.5, 2.0], total_dur_s=4.0).read_bytes()
+
+        store: dict[str, dict[str, bytes]] = {
+            "RdxradiTor/pianocore-subset-a-unique": {
+                "Crash_Test.mid": midi_bytes,
+                "rendered_wavs/Crash_Test.wav": wav_bytes,
+            },
+            "RdxradiTor/temp": {},
+        }
+
+        class FakeCrashClient:
+            def __init__(self, token=None):
+                pass
+
+            def list_dataset_files(self, repo_id: str, *, revision: str = "main", prefix: str | None = None):
+                d = store.get(repo_id, {})
+                return {k: len(v) for k, v in d.items() if not prefix or k.startswith(prefix.strip("/"))}
+
+            def scan_eligible_alphabetical(self, source_repo: str, **kw):
+                with ResilientHfClient(token=None) as c:
+                    c.list_dataset_files = self.list_dataset_files  # type: ignore
+                    return c.scan_eligible_alphabetical(source_repo, **kw)
+
+            def resolve_temp_storage(self, *, source_repo: str, explicit_temp_repo: str = "", allow_create_repo: bool = True):
+                return dr.TempLocation("RdxradiTor/temp", "checkpoints", True, True, "Fake temp repo")
+
+            def download_file(self, repo_id: str, repo_path: str, dest_path: str | Path, **kw):
+                p = Path(dest_path)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(store[repo_id][repo_path.lstrip("/")])
+                return p
+
+            def read_json_with_status(self, repo_id: str, repo_path: str):
+                raw = store.get(repo_id, {}).get(repo_path.lstrip("/"))
+                return (_json.loads(raw.decode("utf-8")), "ok") if raw else (None, "missing")
+
+            def read_json_if_exists(self, repo_id: str, repo_path: str):
+                raw = store.get(repo_id, {}).get(repo_path.lstrip("/"))
+                return _json.loads(raw.decode("utf-8")) if raw else None
+
+            def commit_files(self, repo_id: str, files, commit_message: str, **kw):
+                for loc, dst in files:
+                    store[repo_id][dst.lstrip("/")] = Path(loc).read_bytes()
+                return f"mock://commit/{repo_id}"
+
+            def delete_folder_prefix(self, repo_id: str, folder_prefix: str, commit_message: str):
+                return 0
+
+            def close(self) -> None:
+                pass
+
+        class CrashOnChunk2FahhMidi:
+            def __init__(self, **kw):
+                pass
+
+            def start(self):
+                return self
+
+            def close(self):
+                pass
+
+            def update(self, *a):
+                pass
+
+            def load_midi(self, p):
+                return {"displayTitle": "Crash_Test", "noteCount": 4, "durationSeconds": 2.15}
+
+            def api(self, m, *a):
+                if m == "getSyncManifest":
+                    return {
+                        "synchronization": {"leadInSeconds": 2.0, "firstNoteMidiTimeSeconds": 0.25, "firstNoteVideoTimeSeconds": 2.25, "firstNoteVideoFrame": 68},
+                        "video": {"width": 320, "height": 240, "fps": 30, "totalFrames": 120},
+                    }
+                return {}
+
+            def render_mp4_lossless(self, out_p, *, start_frame=0, end_frame=120, fps=30, width=320, height=240, **kw):
+                if start_frame > 0:
+                    raise RuntimeError("Simulated Chromium tab OOM crash on chunk 2")
+                _encode_synthetic_piano_chunk(range(start_frame, end_frame), Path(out_p), width=width, height=height, fps=fps, strike_frame=68)
+                return {"probe": verify_mp4(out_p, width, height, exact_frames=(end_frame - start_frame))}
+
+        orig_client = dr.ResilientHfClient
+        orig_fm = dr.FahhMidi
+        try:
+            dr.ResilientHfClient = FakeCrashClient  # type: ignore
+            dr.FahhMidi = CrashOnChunk2FahhMidi  # type: ignore
+            os.environ["HF_TOKEN"] = "hf_test_dummy"
+            plan_f = self.tmp / "crash_plan.json"
+            rep_dir = self.tmp / "crash_reports"
+            dr.main(["--mode", "prepare", "--plan", str(plan_f)])
+            with self.assertRaises(RuntimeError):
+                dr.main([
+                    "--mode", "render", "--plan", str(plan_f), "--report-dir", str(rep_dir),
+                    "--chunk-seconds", "2", "--checkpoint-commit-interval", "10",  # Force unstaged chunk 0 before crash!
+                    "--fps", "30", "--width", "320", "--height", "240",
+                    "--preset-x264", "ultrafast", "--preset", "", "--log-interval", "999",
+                ])
+
+            # Chunk 0 + checkpoint.json MUST have been emergency-flushed to temp!
+            temp_keys = list(store["RdxradiTor/temp"].keys())
+            self.assertTrue(any(k.endswith("checkpoint.json") for k in temp_keys))
+            self.assertTrue(any(k.endswith("chunk_00000_0000000_0000060.mp4") for k in temp_keys))
+
+            # Daily state + structured error report MUST be persisted in source_repo logs/!
+            main_store = store["RdxradiTor/pianocore-subset-a-unique"]
+            self.assertIn("logs/video_daily_state.json", main_store)
+            daily_doc = _json.loads(main_store["logs/video_daily_state.json"].decode("utf-8"))
+            self.assertEqual(daily_doc["status"], "FAILED_CHECKPOINTED")
+            self.assertEqual(daily_doc["in_progress_song"], "Crash_Test.mid")
+            self.assertTrue(any(k.startswith("logs/mp4_errors/") and k.endswith(".json") for k in main_store))
+            self.assertTrue((rep_dir / "error_report.json").exists())
+            self.assertGreater(ensure_free_disk_bytes(self.tmp, 1024, label="tmp"), 1024)
+        finally:
+            dr.ResilientHfClient = orig_client  # type: ignore
+            dr.FahhMidi = orig_fm  # type: ignore
+
+    def test_07_stall_watchdog_aborts_hung_stream(self) -> None:
+        srv = _PipeServer(dist_dir=None)
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], stdin=subprocess.PIPE)
+        stop_evt = threading.Event()
+        try:
+            srv.begin_pipe(proc, 320, 240)
+            fm = FahhMidi(timeout_s=5, stall_timeout_s=0.35)
+            fm._pipe_server = srv
+            mon = threading.Thread(
+                target=fm._monitor,
+                args=(stop_evt, proc, 5.0, "stall-test", 30, 320, 240, 0.35, 60),
+                daemon=True,
+            )
+            mon.start()
+            mon.join(timeout=3.0)
+            self.assertFalse(mon.is_alive(), "Stall monitor thread did not trigger in time")
+            self.assertIsNotNone(srv._pipe_error)
+            self.assertIn("Render stalled", str(srv._pipe_error))
+            proc.wait(timeout=3.0)
+            self.assertIsNotNone(proc.poll())
+        finally:
+            stop_evt.set()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            srv.close()
+
+    def test_08_real_headless_browser_chrome_canvas_to_av_synced_mp4_e2e(self) -> None:
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe required for real browser E2E test")
+        dist_index = Path(__file__).resolve().parent.parent / "dist" / "index.html"
+        if not dist_index.exists():
+            self.skipTest("Built dist/index.html missing; run npm run build first")
+
+        midi_path = _create_test_midi(self.tmp / "Real_E2E_Piece.mid", [0.30, 0.80, 1.30, 1.80, 2.30], dur_last=0.4)
+        # Render realistic WAV with 0.45s VST preroll delay -> acoustic onset at 0.75s
+        wav_path = _create_piano_like_wav(self.tmp / "Real_E2E_Piece.wav", [0.75, 1.25, 1.75, 2.25, 2.75], total_dur_s=5.0)
+
+        try:
+            fm = FahhMidi(viewport=(640, 400), timeout_s=60, stall_timeout_s=30)
+            fm.start()
+        except Exception as exc:
+            self.skipTest(f"No headless Chromium/Chrome/Edge available locally: {exc}")
+
+        try:
+            fm.update({"video.width": 640, "video.height": 400, "video.fps": 30, "video.leadInSeconds": 2.0, "video.tailOutSeconds": 1.0})
+            song_info = fm.load_midi(midi_path)
+            self.assertEqual(song_info["noteCount"], 5)
+            manifest = fm.api("getSyncManifest")
+            total_frames = int(manifest["video"]["totalFrames"])
+            mid_frame = total_frames // 2
+
+            c0 = self.tmp / "real_chunk_0.mp4"
+            c1 = self.tmp / "real_chunk_1.mp4"
+            r0 = fm.render_mp4_lossless(
+                c0, fps=30, width=640, height=400, crf=18, preset="ultrafast",
+                start_frame=0, end_frame=mid_frame, write_manifest=False, log_interval_s=60, log_label="e2e-c0",
+            )
+            r1 = fm.render_mp4_lossless(
+                c1, fps=30, width=640, height=400, crf=18, preset="ultrafast",
+                start_frame=mid_frame, end_frame=total_frames, write_manifest=False, log_interval_s=60, log_label="e2e-c1",
+            )
+            self.assertEqual(r0["framesWritten"], mid_frame)
+            self.assertEqual(r1["framesWritten"], total_frames - mid_frame)
+        finally:
+            fm.close()
+
+        assembled = self.tmp / "real_assembled_silent.mp4"
+        concat_info = concat_mp4_chunks(
+            [c0, c1], assembled,
+            expected_width=640, expected_height=400, expected_fps=30, expected_total_frames=total_frames,
+        )
+        self.assertEqual(concat_info["nb_frames"], total_frames)
+        self.assertLess(concat_info["drift_ms"], 5.0)
+
+        final_mp4 = self.tmp / "Real_E2E_Piece.mp4"
+        report = avs.mux_verified_av(
+            video_path=assembled, audio_path=wav_path, midi_path=midi_path,
+            output_path=final_mp4, manifest=manifest, expected_preroll_hint_s=0.45,
+            outro_padding_sec=1.0, crf_tail=18, preset_tail="ultrafast",
+        )
+        # Visual strike at 2.30s; audio onset at 0.75s -> expected audio shift ~ +1.55s
+        self.assertTrue(report.sync_verified)
+        self.assertEqual(report.audit_verdict, "VERIFIED")
+        self.assertAlmostEqual(report.applied_audio_delay_s, 1.55, delta=0.04)
+        self.assertIsNotNone(report.post_mux_pre_strike_db)
+        self.assertIsNotNone(report.post_mux_post_strike_db)
+        self.assertLess(report.post_mux_pre_strike_db, -45.0)
+        self.assertGreater(report.post_mux_post_strike_db, -25.0)
+
+        final_probe = verify_mp4(final_mp4, 640, 400, min_frames=total_frames, require_audio=True)
+        self.assertEqual(final_probe["audio_streams"], 1)
 
 
 if __name__ == "__main__":

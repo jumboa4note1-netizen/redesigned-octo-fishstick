@@ -98,6 +98,10 @@ class SyncAuditReport:
     post_mux_post_strike_db: Optional[float]
     sync_verified: bool
     notes: str
+    post_mux_peak_dbfs: Optional[float] = None
+    late_piece_drift_ms: Optional[float] = None
+    late_piece_xcorr_r: Optional[float] = None
+    audit_verdict: str = "VERIFIED"
 
 
 def _resolve_bin(explicit: Optional[str], name: str) -> str:
@@ -676,6 +680,86 @@ def is_frame_clean_idle(img_path: Path) -> bool:
         return False
 
 
+def _measure_late_drift(
+    mp4_path: Path,
+    midi: MidiTimeline,
+    expected_delay_s: float,
+    dur_s: float,
+    ffmpeg_exe: str,
+) -> tuple[Optional[float], Optional[float]]:
+    """Measure late-song audio-to-MIDI drift (ms) in the second half of long rendered MP4s."""
+    if dur_s < 22.0 or midi.note_count < 12 or (midi.last_note_s - midi.first_note_s) < 16.0:
+        return None, None
+    mid_piece = 0.5 * (midi.first_note_s + midi.last_note_s) + expected_delay_s
+    eval_start = max(expected_delay_s + midi.first_note_s + 8.0, min(dur_s - 12.0, mid_piece))
+    if eval_start + 10.0 > dur_s:
+        return None, None
+    pcm = _decode_pcm_f32_mono(mp4_path, ffmpeg_exe, start_s=eval_start, duration_s=10.0, sample_rate=48000)
+    step_samples = 96  # 2 ms bins @ 48 kHz
+    n_bins = len(pcm) // step_samples
+    if n_bins < 500:
+        return None, None
+
+    rms_b = [0.0] * n_bins
+    hf_b = [0.0] * n_bins
+    prev_x = 0.0
+    for b in range(n_bins):
+        base = b * step_samples
+        ssq = 0.0
+        sdx = 0.0
+        for j in range(step_samples):
+            x = pcm[base + j]
+            ssq += x * x
+            sdx += abs(x - prev_x)
+            prev_x = x
+        rms_b[b] = math.sqrt(ssq / step_samples)
+        hf_b[b] = sdx / step_samples
+
+    aud_osf = [0.0] * n_bins
+    for b in range(3, n_bins):
+        pe = sum(rms_b[max(0, b - 4) : b]) / max(1, b - max(0, b - 4))
+        ph = sum(hf_b[max(0, b - 4) : b]) / max(1, b - max(0, b - 4))
+        aud_osf[b] = max(0.0, rms_b[b] - 1.12 * pe) * 0.55 + max(0.0, hf_b[b] - 1.12 * ph) * 0.45
+
+    pad_s = 0.20  # +/- 200 ms shift window
+    midi_bins_n = int(round((10.0 + 2 * pad_s) / 0.002))
+    midi_curve = [0.0] * midi_bins_n
+    win_m0 = eval_start - expected_delay_s - pad_s
+    win_m1 = win_m0 + 10.0 + 2 * pad_s
+    decay = math.exp(-2.0 / 18.0)
+    active_in_win = 0
+    for t_m, _note, vel in midi.onsets:
+        if t_m < win_m0 or t_m >= win_m1:
+            continue
+        active_in_win += 1
+        bi = int(round((t_m - win_m0) / 0.002))
+        w = (vel / 127.0) ** 0.8
+        for k in range(16):
+            if 0 <= bi + k < midi_bins_n:
+                midi_curve[bi + k] += w * (decay ** k)
+
+    if active_in_win < 5:
+        return None, None
+
+    pad_b = int(round(pad_s / 0.002))  # 100 bins = 200 ms
+    best_r = -1.0
+    best_lag_b = 0
+    for lag_b in range(-75, 76):  # +/- 150 ms around nominal
+        m_start = pad_b - lag_b
+        m_slice = midi_curve[m_start : m_start + n_bins]
+        if len(m_slice) < 300:
+            continue
+        r = _pearson_corr(m_slice, aud_osf[: len(m_slice)])
+        if r > best_r:
+            best_r = r
+            best_lag_b = lag_b
+
+    if best_r < 0.12:
+        return None, round(max(0.0, best_r), 4)
+    # Subtract nominal ~4 ms centroid lag from acoustic OSF peak vs hammer attack
+    return round(best_lag_b * 2.0 - 4.0, 2), round(best_r, 4)
+
+
 def _extract_clean_idle_frame(video_path: Path, video_dur: float, work_dir: Path, ffmpeg: str) -> Path:
     out_png = work_dir / f"idle_tail_{os.getpid()}.png"
     for cand_t in (max(0.05, video_dur - 0.15), 0.30, 0.15, 0.60):
@@ -824,7 +908,7 @@ def mux_verified_av(
                     text=True,
                     timeout=180,
                 )
-                if rc.returncode == 0 and ext_mp4.exists() and ext_mp4.stat().st_size > 4096:
+                if rc.returncode == 0 and ext_mp4.exists() and ext_mp4.stat().st_size > 512:
                     video_for_mux = ext_mp4
                 else:
                     extended_s = 0.0
@@ -895,10 +979,14 @@ def mux_verified_av(
         if final_info["video_count"] < 1 or final_info["audio_count"] < 1:
             raise RuntimeError(f"Muxed MP4 missing streams (video={final_info['video_count']}, audio={final_info['audio_count']})")
 
-        # Gate check right around visual strike inside final muxed MP4
+        # Gate check right around visual strike + late-piece drift verification inside final muxed MP4
         pre_db: Optional[float] = None
         post_db: Optional[float] = None
+        peak_dbfs: Optional[float] = None
+        late_drift_ms: Optional[float] = None
+        late_r: Optional[float] = None
         sync_ok = True
+        verdict = "VERIFIED"
         try:
             strike_t = vis_analysis.verified_strike_s
             pre_len = min(0.20, max(0.05, strike_t - 0.03))
@@ -912,17 +1000,28 @@ def mux_verified_av(
             if len(post_pcm) > 100:
                 post_rms = math.sqrt(sum(x * x for x in post_pcm) / len(post_pcm))
                 post_db = _amplitude_to_db(post_rms)
+                peak_dbfs = round(_amplitude_to_db(max(abs(x) for x in post_pcm)), 2)
             if post_db is not None and post_db < -70.0:
                 sync_ok = False
+                verdict = "WARN_LOW_POST_STRIKE_ENERGY"
+
+            expected_av_offset = vis_analysis.verified_strike_s - midi_tl.first_note_s
+            late_drift_ms, late_r = _measure_late_drift(
+                tmp_out, midi_tl, expected_av_offset, final_info["duration_s"], ffmpeg
+            )
+            if late_drift_ms is not None and late_r is not None and late_r >= 0.25 and abs(late_drift_ms) > 35.0:
+                sync_ok = False
+                verdict = f"WARN_LATE_DRIFT_{late_drift_ms:+.1f}ms"
         except Exception:
             pass
 
         tmp_out.replace(p_out)
+        drift_txt = f", late_drift={late_drift_ms:+.1f}ms(r={late_r:.2f})" if late_drift_ms is not None and late_r is not None else ""
         _log(
             f"[mux] OK -> {p_out.name} ({final_info['size_bytes'] / (1024*1024):.2f} MB, "
-            f"dur={final_info['duration_s']:.3f}s | pre_strike={pre_db:.1f}dB, post_strike={post_db:.1f}dB)"
+            f"dur={final_info['duration_s']:.3f}s | pre_strike={pre_db:.1f}dB, post_strike={post_db:.1f}dB{drift_txt} | verdict={verdict})"
             if (pre_db is not None and post_db is not None)
-            else f"[mux] OK -> {p_out.name} ({final_info['size_bytes'] / (1024*1024):.2f} MB, dur={final_info['duration_s']:.3f}s)"
+            else f"[mux] OK -> {p_out.name} ({final_info['size_bytes'] / (1024*1024):.2f} MB, dur={final_info['duration_s']:.3f}s | verdict={verdict})"
         )
 
         return SyncAuditReport(
@@ -941,6 +1040,10 @@ def mux_verified_av(
             post_mux_post_strike_db=round(post_db, 2) if post_db is not None else None,
             sync_verified=sync_ok,
             notes=f"{aud_analysis.method} | {vis_analysis.notes}",
+            post_mux_peak_dbfs=peak_dbfs,
+            late_piece_drift_ms=late_drift_ms,
+            late_piece_xcorr_r=late_r,
+            audit_verdict=verdict,
         )
     finally:
         if tmp_out.exists():

@@ -214,6 +214,40 @@ def concat_mp4_chunks(
         list_file.unlink(missing_ok=True)
 
 
+def _available_ram_mb() -> int:
+    """Return approximate free/available system memory in MB across Linux and Windows."""
+    try:
+        for line in open("/proc/meminfo", encoding="utf-8"):
+            if line.startswith("MemAvailable"):
+                return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MEMSTAT(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            ms = _MEMSTAT()
+            ms.dwLength = ctypes.sizeof(_MEMSTAT)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                return int(ms.ullAvailPhys // (1024 * 1024))
+        except Exception:
+            pass
+    return -1
+
+
 class _PipeServer:
     """Single-origin localhost HTTP server that serves dist/ and pipes raw RGBA frames straight into ffmpeg stdin."""
 
@@ -224,6 +258,7 @@ class _PipeServer:
         self._expected_frame_bytes = 0
         self._frames_written = 0
         self._pipe_error: Optional[str] = None
+        self._last_frame_monotonic: float = time.monotonic()
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -276,6 +311,9 @@ class _PipeServer:
                     self.send_error(HTTPStatus.BAD_REQUEST, outer._pipe_error)
                     return
                 with outer._stdin_lock:
+                    if outer._pipe_error:
+                        self.send_error(HTTPStatus.SERVICE_UNAVAILABLE, outer._pipe_error)
+                        return
                     proc = outer._proc
                     if proc is None or proc.stdin is None:
                         self.send_error(HTTPStatus.SERVICE_UNAVAILABLE, "No active ffmpeg pipe")
@@ -283,6 +321,7 @@ class _PipeServer:
                     try:
                         proc.stdin.write(body)
                         outer._frames_written += 1
+                        outer._last_frame_monotonic = time.monotonic()
                     except Exception as exc:
                         outer._pipe_error = str(exc)
                         self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR, outer._pipe_error)
@@ -310,6 +349,29 @@ class _PipeServer:
             self._expected_frame_bytes = width * height * 4
             self._frames_written = 0
             self._pipe_error = None
+            self._last_frame_monotonic = time.monotonic()
+
+    def activity_age_seconds(self) -> float:
+        with self._stdin_lock:
+            return max(0.0, time.monotonic() - self._last_frame_monotonic)
+
+    def abort_pipe(self, reason: str) -> None:
+        """Terminate active ffmpeg pipe immediately when watchdog detects a renderer stall."""
+        proc: Optional[subprocess.Popen[bytes]]
+        with self._stdin_lock:
+            if not self._pipe_error:
+                self._pipe_error = reason
+            proc = self._proc
+            if proc and proc.stdin:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+        if proc and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     def end_pipe(self) -> tuple[int, Optional[str]]:
         with self._stdin_lock:
@@ -346,6 +408,7 @@ class FahhMidi:
         startup_settings: Optional[dict | str | Path] = None,
         on_progress: Optional[Callable[[float, int, int], None]] = None,
         timeout_s: float = 120,
+        stall_timeout_s: Optional[float] = None,
     ):
         self.explicit_url = url or os.environ.get("FAHH_MIDI_URL")
         self.headless = headless
@@ -354,6 +417,9 @@ class FahhMidi:
         self.startup_settings = startup_settings
         self.on_progress = on_progress
         self.timeout_ms = int(timeout_s * 1000)
+        self.stall_timeout_s = float(
+            stall_timeout_s if stall_timeout_s is not None else os.environ.get("FAHH_STALL_TIMEOUT_S", "180")
+        )
         self._pw = None
         self._browser: Optional[Browser] = None
         self.page: Optional[Page] = None
@@ -367,6 +433,24 @@ class FahhMidi:
     def __exit__(self, *exc) -> None:
         self.close()
 
+    def _launch_browser(self) -> Browser:
+        assert self._pw is not None
+        launch_args = ["--autoplay-policy=no-user-gesture-required", "--disable-dev-shm-usage"]
+        if self.channel:
+            return self._pw.chromium.launch(headless=self.headless, channel=self.channel, args=launch_args)
+
+        bundled_exe = getattr(self._pw.chromium, "executable_path", None)
+        if bundled_exe and Path(bundled_exe).exists():
+            return self._pw.chromium.launch(headless=self.headless, args=launch_args)
+
+        # Fallback cleanly to system Chrome / Edge when Playwright's bundled browser is absent (e.g., local Windows dev)
+        for cand_channel in ("chrome", "msedge"):
+            try:
+                return self._pw.chromium.launch(headless=self.headless, channel=cand_channel, args=launch_args)
+            except Exception:
+                continue
+        return self._pw.chromium.launch(headless=self.headless, args=launch_args)
+
     def start(self) -> "FahhMidi":
         dist_dir: Optional[Path] = None
         if not self.explicit_url:
@@ -375,11 +459,7 @@ class FahhMidi:
         target_url = self.explicit_url or f"{self._pipe_server.base_url}/index.html"
 
         self._pw = sync_playwright().start()
-        self._browser = self._pw.chromium.launch(
-            headless=self.headless,
-            channel=self.channel,
-            args=["--autoplay-policy=no-user-gesture-required", "--disable-dev-shm-usage"],
-        )
+        self._browser = self._launch_browser()
         ctx = self._browser.new_context(viewport={"width": self.viewport[0], "height": self.viewport[1]}, accept_downloads=True)
         self.page = ctx.new_page()
         self.page.set_default_timeout(self.timeout_ms)
@@ -532,6 +612,7 @@ class FahhMidi:
         write_manifest: bool = True,
         log_interval_s: Optional[float] = None,
         log_label: str = "render",
+        stall_timeout_s: Optional[float] = None,
     ) -> dict[str, Any]:
         """Stream lossless raw RGBA frames straight into single-pass high-quality H.264 MP4 via ffmpeg."""
         assert self._pipe_server is not None
@@ -600,9 +681,13 @@ class FahhMidi:
         self._pipe_server.begin_pipe(proc, w, h)
         if log_interval_s is None:
             log_interval_s = float(os.environ.get("FAHH_LOG_INTERVAL_S", "300"))
+        eff_stall = float(stall_timeout_s if stall_timeout_s is not None else self.stall_timeout_s)
+        expected_chunk_frames = (int(end_frame) - int(start_frame)) if (start_frame is not None and end_frame is not None) else None
         stop_evt = threading.Event()
         mon = threading.Thread(
-            target=self._monitor, args=(stop_evt, proc, log_interval_s, log_label, fps_i, w, h), daemon=True
+            target=self._monitor,
+            args=(stop_evt, proc, log_interval_s, log_label, fps_i, w, h, eff_stall, expected_chunk_frames),
+            daemon=True,
         )
         mon.start()
 
@@ -623,19 +708,26 @@ class FahhMidi:
 
         try:
             res = self.api("streamFramesToLocalServer", opts)
-        except Exception:
+        except Exception as exc:
             stop_evt.set()
-            self._pipe_server.end_pipe()
-            proc.kill()
+            _, pipe_err = self._pipe_server.end_pipe()
+            if proc.poll() is None:
+                proc.kill()
             proc.wait()
+            if proc.stderr:
+                proc.stderr.close()
             if tmp_path.exists():
                 tmp_path.unlink()
+            if pipe_err:
+                raise FahhMidiError(f"Frame stream aborted ({pipe_err}): {exc}") from exc
             raise
 
         stop_evt.set()
         written, pipe_err = self._pipe_server.end_pipe()
         print(f"[{log_label}] frames streamed: {written}; waiting for ffmpeg to finalize...", flush=True)
         stderr_bytes = proc.stderr.read() if proc.stderr else b""
+        if proc.stderr:
+            proc.stderr.close()
         ret = proc.wait()
         if pipe_err:
             if tmp_path.exists():
@@ -660,17 +752,38 @@ class FahhMidi:
         return {"manifest": manifest, "probe": probe, "framesWritten": written}
 
 
-    def _monitor(self, stop: threading.Event, proc: Any, interval: float, label: str, fps: int, w: int, h: int) -> None:
-        """Heartbeat: prints frames captured, fps (overall + last interval), ETA, health, every `interval` seconds."""
+    def _monitor(
+        self,
+        stop: threading.Event,
+        proc: Any,
+        interval: float,
+        label: str,
+        fps: int,
+        w: int,
+        h: int,
+        stall_timeout_s: float = 0.0,
+        expected_chunk_frames: Optional[int] = None,
+    ) -> None:
+        """Heartbeat: prints frames captured, fps, ETA, health, and enforces stall timeout watchdog."""
         srv = self._pipe_server
         t0 = time.monotonic()
         last_t, last_n = t0, 0
-        wait = min(30.0, interval)  # first line early so you know it is alive
-        while not stop.wait(wait):
-            wait = interval
+        next_log_t = t0 + min(30.0, interval)  # first line early so you know it is alive
+        tick = min(interval, max(0.05, stall_timeout_s / 3.0)) if stall_timeout_s > 0 else interval
+        while not stop.wait(tick):
             now = time.monotonic()
+            stalled_s = srv.activity_age_seconds() if srv else 0.0
+            if stall_timeout_s > 0 and stalled_s >= stall_timeout_s:
+                msg = f"Render stalled for {stalled_s:.1f}s without new frames (limit={stall_timeout_s:.1f}s)"
+                print(f"[{label}] !! STALL WATCHDOG: {msg} — aborting hung stream cleanly!", file=sys.stderr, flush=True)
+                if srv:
+                    srv.abort_pipe(msg)
+                break
+            if now < next_log_t:
+                continue
+            next_log_t = now + interval
             n = srv._frames_written if srv else 0
-            total = self._prog_total
+            total = expected_chunk_frames or self._prog_total
             avg = n / max(1e-6, now - t0)
             cur = (n - last_n) / max(1e-6, now - last_t)
             last_t, last_n = now, n
@@ -683,9 +796,9 @@ class FahhMidi:
                 prog, eta_s = f"{n} frames", "ETA ?"
             try:
                 load = os.getloadavg()[0]
-                mem = next((int(l.split()[1]) // 1024 for l in open("/proc/meminfo") if l.startswith("MemAvailable")), -1)
             except Exception:
-                load, mem = -1.0, -1
+                load = -1.0
+            mem = _available_ram_mb()
             ff = "alive" if proc.poll() is None else f"EXITED({proc.returncode})"
             warn = "  !! NO NEW FRAMES since last log (stalled?)" if cur == 0 else ""
             print(

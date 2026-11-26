@@ -67,6 +67,11 @@ class BatchRenderLogicTests(unittest.TestCase):
         self.assertTrue(used_fallback)
         self.assertEqual(repo, "RdxradiTor/sus-public")
 
+    def test_anti_ban_safety_cap_rejects_high_worker_count(self) -> None:
+        with self.assertRaises(SystemExit) as ctx:
+            br.main(["--mode", "worker", "--max-workers", "20"])
+        self.assertIn("Safety guard", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

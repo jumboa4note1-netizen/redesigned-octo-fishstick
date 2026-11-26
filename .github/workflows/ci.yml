@@ -1,0 +1,44 @@
+name: CI Verification (TypeScript, Build & Video Pipeline Tests)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install frontend deps, typecheck, test & build
+        run: |
+          npm ci
+          npm run lint
+          npm test
+          npm run build
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg, Python test dependencies & Chromium
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          pip install --no-cache-dir -r automation/requirements.txt
+          python -m playwright install chromium --with-deps
+
+      - name: Run Python pipeline, AV sync & real Chromium E2E tests
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python -u automation/test_video_pipeline.py
+          python -u automation/test_batch_render.py

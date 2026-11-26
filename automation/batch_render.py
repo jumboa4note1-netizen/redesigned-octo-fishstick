@@ -42,6 +42,7 @@ from huggingface_hub.errors import HfHubHTTPError
 MIN_VALID_MP4_BYTES = 8192
 DEFAULT_SOURCE_REPO = "RdxradiTor/pianocore-subset-a-unique"
 DEFAULT_TARGET_REPO = "RdxradiTor/sus"
+DEFAULT_MAX_WORKERS = 1
 
 
 def utc_now() -> str:
@@ -728,7 +729,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--source-repo", default=DEFAULT_SOURCE_REPO)
     ap.add_argument("--target-repo", default=DEFAULT_TARGET_REPO)
     ap.add_argument("--plan", default="batch_state/pending.json")
-    ap.add_argument("--max-workers", type=int, default=20)
+    ap.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS)
+    ap.add_argument("--allow-unsafe-parallel", action="store_true", help="Override safety cap allowing >2 parallel workers")
     ap.add_argument("--shard-index", type=int, default=0)
     ap.add_argument("--shard-total", type=int, default=1)
     ap.add_argument("--max-runtime-seconds", type=int, default=18000)
@@ -744,6 +746,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--report", default="batch_state/worker_report.json")
     ap.add_argument("--reports-dir", default="batch_state/reports")
     args = ap.parse_args(argv)
+
+    if not args.allow_unsafe_parallel and (args.max_workers > 2 or args.shard_total > 2):
+        raise SystemExit(
+            f"Safety guard: max-workers={args.max_workers}, shard-total={args.shard_total} exceeds 2 parallel workers "
+            "(risk of runner abuse ban). Use daily_runner.py (single worker) or pass --allow-unsafe-parallel."
+        )
 
     if args.mode == "prepare":
         return cmd_prepare(args)
